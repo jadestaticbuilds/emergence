@@ -1606,6 +1606,7 @@ window.__emergence = {
 };
 
 </script>
+<script src="./textures.js"></script>
 <script type="module">
 import * as THREE from './three.module.js';
 
@@ -1650,6 +1651,7 @@ var sun = null, hemi = null, skyMat = null;
 var terrainMesh = null, terrainMat = null, terrainGeo = null;
 var waterMesh = null, waterMat = null;
 var trunks = null, crowns = null, rocksMesh = null;
+var trunkMat = null, crownMat = null;
 var ready = false, frames = 0;
 var placedTrees = 0, placedRocks = 0;
 
@@ -1676,6 +1678,229 @@ function elevAt(gx, gy) { // bilinear elevation, in world units
   var i = y0 * n + x0;
   var a = e[i], b = e[i + 1], c = e[i + n], d = e[i + n + 1];
   return (a + (b - a) * fx + (c - a) * fy + (a - b - c + d) * fx * fy) * VSCALE;
+}
+
+// ============================================================
+// PHOTOGRAPHIC MATERIALS (Dec 22, 2026 — George's verdict on
+// the 3D view: "better but it looks like a cartoon from the
+// year 2003"). The diagnosis: every surface was invented by
+// code — one 384px procedural albedo stretched over a whole
+// continent, smooth blob crowns, no fine detail lighting.
+// This pass puts real CC0 photographs under the same world
+// (sources + licenses: TEXTURES.md):
+//   - textures.js carries the colour maps as base64 JPEG data
+//     URIs (the push pipeline is text-only); they decode here
+//     into THREE textures. Normal maps are derived at runtime
+//     from each colour map's luminance (Sobel) — no second
+//     images ship.
+//   - A pair of mask canvases at the albedo resolution repeats
+//     renderAlbedo's OWN living-lens material classification
+//     (same fields, same thresholds), so the photographic
+//     world is the same world: sand where sand was, rock where
+//     rock was, snow where snow was.
+//   - The terrain material is the existing MeshStandardMaterial
+//     (sun, shadow map, AO all keep working) with an
+//     onBeforeCompile injection: the albedo texture is blended
+//     toward the photo blend by the mask's dry-land factor, and
+//     the geometric normal is perturbed by the blended photo
+//     normals through a derivative tangent frame.
+//   - Two tiling scales (16 and 64 world cells) cross-fade by
+//     camera distance: fine grain at close descent, broad
+//     variation from orbit, repetition broken up further by
+//     the albedo's macro patchiness multiplied over the top.
+//   - Crowns get the canopy photograph + its derived normal;
+//     trunks get the bark photograph. Instancing and the
+//     quality governor are untouched.
+// If textures.js is missing or a decode fails, photoReady
+// stays false and the world renders exactly as it did before
+// this pass — the photographs are an upgrade, never a dependency.
+// ============================================================
+var photoTex = null;        // { grass: {map, nrm}, ... } once decoded
+var photoReady = false;     // colour maps decoded + derived
+var photoApplied = false;   // maps actually bound to materials
+var photoUniforms = null;   // shared uniform objects for the terrain shader
+var terrainShader = null;   // captured in onBeforeCompile
+
+function makePhotoUniforms() {
+  var dummyC = new THREE.DataTexture(new Uint8Array([128, 128, 128, 255]), 1, 1);
+  dummyC.needsUpdate = true;
+  var dummyN = new THREE.DataTexture(new Uint8Array([128, 128, 255, 255]), 1, 1);
+  dummyN.needsUpdate = true;
+  return {
+    uTexGrass: { value: dummyC }, uTexGrassN: { value: dummyN },
+    uTexDirt: { value: dummyC }, uTexDirtN: { value: dummyN },
+    uTexRock: { value: dummyC }, uTexRockN: { value: dummyN },
+    uTexSand: { value: dummyC }, uTexSandN: { value: dummyN },
+    uTexSnow: { value: dummyC }, uTexSnowN: { value: dummyN },
+    uMask1: { value: dummyC }, uMask2: { value: dummyC }, uAO: { value: dummyC },
+    uPhotoOn: { value: 0 },
+    uTileNear: { value: 16.0 }, uTileFar: { value: 64.0 }
+  };
+}
+
+function makePhotoTexture(img) {
+  var t = new THREE.Texture(img);
+  t.wrapS = t.wrapT = THREE.RepeatWrapping;
+  t.colorSpace = THREE.SRGBColorSpace;
+  t.anisotropy = 8;
+  t.needsUpdate = true;
+  return t;
+}
+
+// Tangent-space normal map from a colour photograph's luminance
+// (Sobel), derived at 512px regardless of source size — relief
+// detail at that resolution is plenty, and it keeps the one-time
+// derivation cost small. Wrap-aware: edges sample across the seam.
+function sobelNormalTexture(img, strength) {
+  var S = 512;
+  var c = document.createElement('canvas'); c.width = S; c.height = S;
+  var g = c.getContext('2d', { willReadFrequently: true });
+  g.drawImage(img, 0, 0, S, S);
+  var src = g.getImageData(0, 0, S, S).data;
+  var lum = new Float32Array(S * S);
+  for (var i = 0, j = 0; i < src.length; i += 4, j++)
+    lum[j] = (src[i] * 0.299 + src[i + 1] * 0.587 + src[i + 2] * 0.114) / 255;
+  var out = g.createImageData(S, S), d = out.data;
+  for (var y = 0; y < S; y++) for (var x = 0; x < S; x++) {
+    var xm = (x - 1 + S) % S, xp = (x + 1) % S, ym = (y - 1 + S) % S, yp = (y + 1) % S;
+    var tl = lum[ym * S + xm], tt = lum[ym * S + x], tr = lum[ym * S + xp];
+    var lf = lum[y * S + xm], rt = lum[y * S + xp];
+    var bl = lum[yp * S + xm], bt = lum[yp * S + x], br = lum[yp * S + xp];
+    var gx = (tr + 2 * rt + br) - (tl + 2 * lf + bl);
+    var gy = (bl + 2 * bt + br) - (tl + 2 * tt + tr);
+    var nx = -gx * strength, ny = gy * strength, nz = 1;
+    var il = 1 / Math.sqrt(nx * nx + ny * ny + 1);
+    var o = (y * S + x) * 4;
+    d[o] = (nx * il * 0.5 + 0.5) * 255;
+    d[o + 1] = (ny * il * 0.5 + 0.5) * 255;
+    d[o + 2] = (nz * il * 0.5 + 0.5) * 255;
+    d[o + 3] = 255;
+  }
+  g.putImageData(out, 0, 0);
+  var t = new THREE.CanvasTexture(c);
+  t.wrapS = t.wrapT = THREE.RepeatWrapping;
+  return t;
+}
+
+var NORMAL_STRENGTH = { grass: 2.0, dirt: 2.4, rock: 3.0, sand: 1.6, snow: 0.9, canopy: 2.6, bark: 2.6 };
+function loadPhotoTextures() {
+  var srcs = W.EM_TEXTURES;
+  if (!srcs) return; // textures.js absent — pre-pass rendering stands
+  var names = Object.keys(srcs);
+  var left = names.length, failed = false;
+  var acc = {};
+  names.forEach(function (name) {
+    var img = new Image();
+    img.onload = function () {
+      acc[name] = { map: makePhotoTexture(img), nrm: sobelNormalTexture(img, NORMAL_STRENGTH[name] || 2.0) };
+      if (--left === 0) finishLoad();
+    };
+    img.onerror = function () { failed = true; if (--left === 0) finishLoad(); };
+    img.src = srcs[name];
+  });
+  function finishLoad() {
+    if (failed || Object.keys(acc).length !== names.length) return;
+    photoTex = acc;
+    // Flora repeats live on the flora textures only — the terrain
+    // shader computes its own world-space UVs and never reads
+    // texture.repeat, so sharing the objects is safe.
+    photoTex.canopy.map.repeat.set(2, 2); photoTex.canopy.nrm.repeat.set(2, 2);
+    photoTex.bark.map.repeat.set(2, 1); photoTex.bark.nrm.repeat.set(2, 1);
+    photoReady = true;
+    applyPhotoMaterials();
+  }
+}
+
+// Bind the photographs to the terrain uniforms and the flora
+// materials. Safe to call before init() has built anything —
+// every target is guarded, and init() calls it again at the end.
+function applyPhotoMaterials() {
+  if (!photoReady || !photoTex) return;
+  if (photoUniforms) {
+    photoUniforms.uTexGrass.value = photoTex.grass.map;
+    photoUniforms.uTexGrassN.value = photoTex.grass.nrm;
+    photoUniforms.uTexDirt.value = photoTex.dirt.map;
+    photoUniforms.uTexDirtN.value = photoTex.dirt.nrm;
+    photoUniforms.uTexRock.value = photoTex.rock.map;
+    photoUniforms.uTexRockN.value = photoTex.rock.nrm;
+    photoUniforms.uTexSand.value = photoTex.sand.map;
+    photoUniforms.uTexSandN.value = photoTex.sand.nrm;
+    photoUniforms.uTexSnow.value = photoTex.snow.map;
+    photoUniforms.uTexSnowN.value = photoTex.snow.nrm;
+    photoUniforms.uPhotoOn.value = 1;
+  }
+  if (crownMat && !crownMat.map) {
+    crownMat.map = photoTex.canopy.map;
+    crownMat.normalMap = photoTex.canopy.nrm;
+    crownMat.normalScale.set(0.85, 0.85);
+    crownMat.needsUpdate = true;
+  }
+  if (trunkMat && !trunkMat.map) {
+    trunkMat.map = photoTex.bark.map;
+    trunkMat.normalMap = photoTex.bark.nrm;
+    trunkMat.normalScale.set(0.9, 0.9);
+    trunkMat.color.set(0xffffff);
+    trunkMat.needsUpdate = true;
+  }
+  photoApplied = true;
+  floraDirty = true; // crown instance colours re-tint against the photo
+}
+
+// ---------- material masks: renderAlbedo's classification, as data ----------
+// mask1: R grass, G rock (incl. scree), B sand, A dry-land (1 - water)
+// mask2: R snow, G forest floor, B shore wet-band darkening, A macro
+// The weights replicate the living lens in renderAlbedo() line for
+// line — same fields (up.*), same detail maps, same thresholds —
+// so the photographs land exactly where the procedural materials
+// already were. Rebuilt wherever the albedo is rebuilt.
+var maskCanvas = null, maskCtx = null, maskImg = null, maskTex = null;
+var mask2Canvas = null, mask2Ctx = null, mask2Img = null, mask2Tex = null;
+function buildPhotoMasks() {
+  var w = W.world;
+  if (!w || !W.up || !W.detail) return;
+  var R = W.R, up = W.up, det = W.detail;
+  if (!maskCanvas || maskCanvas.width !== R) {
+    maskCanvas = document.createElement('canvas'); maskCanvas.width = R; maskCanvas.height = R;
+    maskCtx = maskCanvas.getContext('2d');
+    maskImg = maskCtx.createImageData(R, R);
+    if (maskTex) maskTex.dispose();
+    maskTex = new THREE.CanvasTexture(maskCanvas);
+    mask2Canvas = document.createElement('canvas'); mask2Canvas.width = R; mask2Canvas.height = R;
+    mask2Ctx = mask2Canvas.getContext('2d');
+    mask2Img = mask2Ctx.createImageData(R, R);
+    if (mask2Tex) mask2Tex.dispose();
+    mask2Tex = new THREE.CanvasTexture(mask2Canvas);
+    if (photoUniforms) { photoUniforms.uMask1.value = maskTex; photoUniforms.uMask2.value = mask2Tex; }
+  }
+  var d1 = maskImg.data, d2 = mask2Img.data;
+  for (var p = 0, q = 0; p < R * R; p++, q += 4) {
+    var e = up.elev[p], wd = up.wdep[p], mo = up.mois[p], sn = up.snow[p], tp = up.temp[p];
+    var ga = up.grass[p], ta = up.tree[p];
+    var macro = det.macro[p], mid = det.mid[p], clump = det.clump[p];
+    var slope = Math.sqrt(up.gx[p] * up.gx[p] + up.gy[p] * up.gy[p]);
+    var sandF = 0;
+    if (e >= -0.6) sandF = clamp(sstep(2.6, 0.3, e) * (0.55 + mid * 0.6), 0, 1) * 0.85;
+    var screeF = sstep(0.22, 0.45, slope) * (1 - sstep(0.55, 1.05, slope)) * sstep(-0.5, 1.5, e);
+    var rockF = clamp((sstep(0.5, 1.2, slope) * 0.9 + sstep(24, 42, e) * 0.55) * (0.75 + mid * 0.45), 0, 1);
+    rockF = clamp(rockF + screeF * 0.55 * (1 - rockF), 0, 1);
+    var gcov = 0;
+    if (ga > 0.02) {
+      gcov = clamp(ga * (0.72 + macro * 0.56) * 1.35, 0, 1);
+      var bareF = sstep(0.58, 0.28, clump) * sstep(0.5, 0.22, mo);
+      gcov *= (1 - bareF * 0.75);
+    }
+    var tcov = ta > 0.02 ? clamp(ta * (0.74 + macro * 0.52) * 1.3, 0, 1) : 0;
+    var snF = clamp(sn * 1.5 + (tp < -3 ? sstep(-3, -10, tp) * 0.65 : 0), 0, 1);
+    snF *= (0.62 + mid * 0.62) * (1 - sstep(0.7, 1.6, slope) * 0.72);
+    var wet = 0;
+    if (e >= 0 && wd <= 0.02) wet = sstep(1.1, 0.12, e) * (0.4 + mid * 0.3);
+    d1[q] = gcov * 255; d1[q + 1] = rockF * 255; d1[q + 2] = sandF * 255; d1[q + 3] = (1 - up.water[p]) * 255;
+    d2[q] = snF * 255; d2[q + 1] = tcov * 255; d2[q + 2] = wet * 255; d2[q + 3] = macro * 255;
+  }
+  maskCtx.putImageData(maskImg, 0, 0);
+  maskTex.needsUpdate = true;
+  mask2Ctx.putImageData(mask2Img, 0, 0);
+  mask2Tex.needsUpdate = true;
 }
 
 // ---------- terrain ----------
@@ -1707,6 +1932,7 @@ function buildTerrain() {
 // double-shade). Lens is forced to 'living' for the 3D read
 // and restored after.
 var albedoCanvas = null, albedoCtx = null, albedoImg = null, albedoTex = null;
+var aoCanvas = null, aoCtx = null, aoImg = null, aoTex = null;
 function updateTexture() {
   var prevLens = W.lens;
   W.lens = 'living';
@@ -1724,14 +1950,30 @@ function updateTexture() {
     albedoTex.anisotropy = 4;
     terrainMat.map = albedoTex;
     terrainMat.needsUpdate = true;
+    // AO rides its own grayscale texture too: the photographic
+    // blend replaces the albedo colour, so it needs the AO
+    // separately to multiply back in (the albedo canvas keeps
+    // its baked AO for the non-photo path).
+    aoCanvas = document.createElement('canvas');
+    aoCanvas.width = R; aoCanvas.height = R;
+    aoCtx = aoCanvas.getContext('2d');
+    aoImg = aoCtx.createImageData(R, R);
+    if (aoTex) aoTex.dispose();
+    aoTex = new THREE.CanvasTexture(aoCanvas);
+    if (photoUniforms) photoUniforms.uAO.value = aoTex;
   }
-  var d = albedoImg.data;
+  var d = albedoImg.data, ad = aoImg.data;
   for (var p = 0, q = 0; p < R * R; p++, q += 4) {
     var ao = up.ao[p];
     d[q] = A[p * 3] * ao; d[q + 1] = A[p * 3 + 1] * ao; d[q + 2] = A[p * 3 + 2] * ao; d[q + 3] = 255;
+    var aob = ao * 255;
+    ad[q] = aob; ad[q + 1] = aob; ad[q + 2] = aob; ad[q + 3] = 255;
   }
   albedoCtx.putImageData(albedoImg, 0, 0);
   albedoTex.needsUpdate = true;
+  aoCtx.putImageData(aoImg, 0, 0);
+  aoTex.needsUpdate = true;
+  buildPhotoMasks();
 }
 
 // ---------- water: a surface only where the field is wet ----------
@@ -1820,6 +2062,16 @@ function buildFlora() {
       clamp(lerp(0.38, 0.30, mo) + jt, 0, 1),
       clamp(lerp(0.15, 0.09, mo) + jt * 0.5, 0, 1),
       THREE.SRGBColorSpace);
+    if (photoApplied) {
+      // The tint above was tuned for untextured crowns. Against
+      // the canopy photograph it would double-darken, so in photo
+      // mode the same moisture tint is re-based around white:
+      // arid crowns stay warm/dark, wet crowns approach neutral.
+      tmpColor.multiplyScalar(2.3);
+      tmpColor.r = Math.min(1, tmpColor.r);
+      tmpColor.g = Math.min(1, tmpColor.g);
+      tmpColor.b = Math.min(1, tmpColor.b);
+    }
     crowns.setColorAt(placedTrees, tmpColor);
     placedTrees++;
   }
@@ -2077,7 +2329,8 @@ function probe() {
     colors.add((px[0] << 16) | (px[1] << 8) | px[2]);
     sum += px[0] + px[1] + px[2];
   }
-  return { distinct: colors.size, mean: sum / (256 * 3), frames: frames, qLevel: qLevel, trees: placedTrees, rocks: placedRocks };
+  return { distinct: colors.size, mean: sum / (256 * 3), frames: frames, qLevel: qLevel, trees: placedTrees, rocks: placedRocks,
+           photo: photoReady, photoApplied: photoApplied, photoTex: photoTex ? Object.keys(photoTex).length : 0 };
 }
 
 // ---------- init ----------
@@ -2123,7 +2376,90 @@ function init() {
   });
   scene.add(new THREE.Mesh(new THREE.SphereGeometry(1600, 24, 12), skyMat));
 
+  photoUniforms = makePhotoUniforms();
   terrainMat = new THREE.MeshStandardMaterial({ roughness: 1.0, metalness: 0.0 });
+  // Photographic blend injection (see the PHOTOGRAPHIC MATERIALS
+  // block above): the standard material keeps its sun, shadow
+  // map and lighting; the injection only rewrites what the
+  // surface IS — albedo blended toward real photographs by the
+  // material masks, geometric normal perturbed by the blended
+  // photo normals. uPhotoOn stays 0 until the photographs have
+  // decoded, so the pre-pass look is the compile-time default.
+  terrainMat.onBeforeCompile = function (shader) {
+    terrainShader = shader;
+    for (var k in photoUniforms) shader.uniforms[k] = photoUniforms[k];
+    shader.vertexShader = 'varying vec3 vWPos;\n' + shader.vertexShader.replace(
+      '#include <worldpos_vertex>',
+      '#include <worldpos_vertex>\n\tvWPos = (modelMatrix * vec4(transformed, 1.0)).xyz;');
+    shader.fragmentShader = (
+      'varying vec3 vWPos;\n' +
+      'uniform sampler2D uTexGrass; uniform sampler2D uTexGrassN;\n' +
+      'uniform sampler2D uTexDirt; uniform sampler2D uTexDirtN;\n' +
+      'uniform sampler2D uTexRock; uniform sampler2D uTexRockN;\n' +
+      'uniform sampler2D uTexSand; uniform sampler2D uTexSandN;\n' +
+      'uniform sampler2D uTexSnow; uniform sampler2D uTexSnowN;\n' +
+      'uniform sampler2D uMask1; uniform sampler2D uMask2; uniform sampler2D uAO;\n' +
+      'uniform float uPhotoOn; uniform float uTileNear; uniform float uTileFar;\n' +
+      'vec3 gPhotoN = vec3(0.0, 0.0, 1.0);\n'
+    ) + shader.fragmentShader
+      .replace('#include <map_fragment>', [
+        '#include <map_fragment>',
+        '{',
+        '  gPhotoN = vec3(0.0, 0.0, 1.0);',
+        '  if (uPhotoOn > 0.5) {',
+        '    vec4 m1 = texture2D(uMask1, vMapUv);',
+        '    vec4 m2 = texture2D(uMask2, vMapUv);',
+        '    float camd = length(cameraPosition - vWPos);',
+        '    float farF = smoothstep(55.0, 170.0, camd);',
+        '    vec2 uvA = vWPos.xz / uTileNear;',
+        '    vec2 uvB = vWPos.xz / uTileFar;',
+        '    float wGrass = m1.r * (1.0 - m2.g * 0.85);',
+        '    float wRock = m1.g;',
+        '    float wSand = m1.b;',
+        '    float wSnow = m2.r;',
+        '    float wDirt = clamp(1.0 - (wGrass + wRock + wSand + wSnow), 0.0, 1.0);',
+        '    vec3 cGrass = mix(texture2D(uTexGrass, uvA).rgb, texture2D(uTexGrass, uvB).rgb, farF);',
+        '    vec3 cDirt0 = mix(texture2D(uTexDirt, uvA).rgb, texture2D(uTexDirt, uvB).rgb, farF);',
+        '    vec3 cRock = mix(texture2D(uTexRock, uvA).rgb, texture2D(uTexRock, uvB).rgb, farF);',
+        '    vec3 cSand = mix(texture2D(uTexSand, uvA).rgb, texture2D(uTexSand, uvB).rgb, farF);',
+        '    vec3 cSnow = mix(texture2D(uTexSnow, uvA).rgb, texture2D(uTexSnow, uvB).rgb, farF);',
+        '    vec3 cDirt = cDirt0 * (1.0 - m2.g * 0.45);',
+        '    vec3 photo = cDirt * wDirt + cGrass * wGrass + cRock * wRock + cSand * wSand + cSnow * wSnow;',
+        '    float wSum = wDirt + wGrass + wRock + wSand + wSnow;',
+        '    photo /= max(wSum, 0.0001);',
+        '    photo *= 0.88 + m2.a * 0.24;',
+        '    photo *= 1.0 - m2.b * 0.30;',
+        '    float aoF = texture2D(uAO, vMapUv).r;',
+        '    diffuseColor.rgb = mix(diffuseColor.rgb, photo * aoF, m1.a);',
+        '    vec3 tn;',
+        '    vec3 nAcc = vec3(0.0);',
+        '    tn = texture2D(uTexDirtN, uvA).rgb * 2.0 - 1.0; nAcc += wDirt * vec3(tn.xy * 0.8, tn.z);',
+        '    tn = texture2D(uTexGrassN, uvA).rgb * 2.0 - 1.0; nAcc += wGrass * vec3(tn.xy * 0.7, tn.z);',
+        '    tn = texture2D(uTexRockN, uvA).rgb * 2.0 - 1.0; nAcc += wRock * vec3(tn.xy * 1.1, tn.z);',
+        '    tn = texture2D(uTexSandN, uvA).rgb * 2.0 - 1.0; nAcc += wSand * vec3(tn.xy * 0.6, tn.z);',
+        '    tn = texture2D(uTexSnowN, uvA).rgb * 2.0 - 1.0; nAcc += wSnow * vec3(tn.xy * 0.35, tn.z);',
+        '    nAcc.xy *= (1.0 - farF) * m1.a;',
+        '    gPhotoN = normalize(nAcc + vec3(0.0, 0.0, 0.001));',
+        '  }',
+        '}'
+      ].join('\n'))
+      .replace('#include <normal_fragment_maps>', [
+        'if (uPhotoOn > 0.5 && (gPhotoN.x != 0.0 || gPhotoN.y != 0.0)) {',
+        '  vec3 wN = inverseTransformDirection(normal, viewMatrix);',
+        '  vec3 q0 = dFdx(vWPos);',
+        '  vec3 q1 = dFdy(vWPos);',
+        '  vec2 st0 = dFdx(vMapUv);',
+        '  vec2 st1 = dFdy(vMapUv);',
+        '  vec3 fT = q0 * st1.t - q1 * st0.t;',
+        '  vec3 fB = q1 * st0.s - q0 * st1.s;',
+        '  if (dot(fT, fT) > 0.00000001 && dot(fB, fB) > 0.00000001) {',
+        '    vec3 wP = normalize(normalize(fT) * gPhotoN.x + normalize(fB) * gPhotoN.y + wN * gPhotoN.z);',
+        '    normal = normalize(transformDirection(wP, viewMatrix));',
+        '  }',
+        '}'
+      ].join('\n'));
+  };
+  terrainMat.customProgramCacheKey = function () { return 'em-photo-terrain-v1'; };
   waterMat = new THREE.MeshStandardMaterial({ roughness: 0.12, metalness: 0.0, transparent: true, opacity: 0.8 });
 
   dummy = new THREE.Object3D();
@@ -2132,8 +2468,10 @@ function init() {
   trunkGeo.translate(0, 0.575, 0);
   var crownGeo = new THREE.IcosahedronGeometry(1.3, 1);
   crownGeo.translate(0, 2.15, 0);
-  trunks = new THREE.InstancedMesh(trunkGeo, new THREE.MeshStandardMaterial({ color: 0x6e4a2c, roughness: 1 }), MAXT);
-  crowns = new THREE.InstancedMesh(crownGeo, new THREE.MeshStandardMaterial({ roughness: 1 }), MAXT);
+  trunkMat = new THREE.MeshStandardMaterial({ color: 0x6e4a2c, roughness: 1 });
+  crownMat = new THREE.MeshStandardMaterial({ roughness: 1 });
+  trunks = new THREE.InstancedMesh(trunkGeo, trunkMat, MAXT);
+  crowns = new THREE.InstancedMesh(crownGeo, crownMat, MAXT);
   trunks.castShadow = true; crowns.castShadow = true;
   trunks.frustumCulled = false; crowns.frustumCulled = false;
   scene.add(trunks); scene.add(crowns);
@@ -2154,11 +2492,13 @@ function init() {
     renderer.setSize(window.innerWidth, window.innerHeight);
   });
   resetView(true);
+  applyPhotoMaterials(); // no-op until the photographs decode
   ready = true;
 }
 
 try {
   init();
+  loadPhotoTextures();
   W.__em3d = {
     frame: frame,
     resetView: function () { resetView(false); },

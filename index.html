@@ -423,6 +423,15 @@ function hydroTick(w) {
 // drowning, drought and cold act through the same envelopes.
 function ecologyDay(w) {
   var N = w.size, rng = w.rng;
+  // Two-phase seeding (Copilot audit fix, Dec 22, 2026): seed events
+  // are COLLECTED during the sweep and APPLIED after it completes.
+  // Seeding inline made establishment depend on direction — a cell
+  // seeded right/below its parent was reached later in the same
+  // row-major sweep and got a growth step that day, while a cell
+  // seeded above/left waited a full day. RNG draws still happen in
+  // the same fixed order during the sweep, so determinism is
+  // unchanged in kind; only the writes are deferred.
+  var seedEvents = [];
   for (var y = 0; y < N; y++) for (var x = 0; x < N; x++) {
     var i = y * N + x, type = w.vegType[i];
     if (type === 0) { w.biomass[i] *= 0.92; continue; }
@@ -454,9 +463,17 @@ function ecologyDay(w) {
         var jFit = type === 1
           ? grassFit(w.moisture[j], w.temperature[j], w.waterDepth[j])
           : treeFit(w.moisture[j], w.temperature[j], w.soil[j], w.waterDepth[j]);
-        if (jFit > 0.25) { w.vegType[j] = type; w.vegetation[j] = 0.10; }
+        if (jFit > 0.25) seedEvents.push(j, type);
       }
     }
+  }
+  // Phase 2: apply the collected seed events. A cell claimed by two
+  // parents keeps the first claim (collection order is the fixed
+  // sweep order, so this stays deterministic); a cell that gained a
+  // type by any other path during the sweep is left alone.
+  for (var s = 0; s < seedEvents.length; s += 2) {
+    var sj = seedEvents[s];
+    if (w.vegType[sj] === 0) { w.vegType[sj] = seedEvents[s + 1]; w.vegetation[sj] = 0.10; }
   }
   // Moisture diffusion + slow drying (the field everything reads).
   var src = w.moisture, tmp = w._delta;
@@ -524,7 +541,34 @@ function applyBrush(w, tool, cx, cy, radius, strength, vegType) {
       if (w.waterDepth[i] < 0.3) { w.vegType[i] = vegType || 1; w.vegetation[i] = Math.max(w.vegetation[i], 0.18); }
     }
   }
-  w.editLog.push({ t: w.tick, tool: tool, x: cx, y: cy, r: radius, s: strength, v: vegType || 0 });
+  // Edit-log coalescing (Copilot audit fix, Dec 22, 2026).
+  // stampAt() calls applyBrush on pointerdown AND every pointermove,
+  // so one stroke used to append dozens-to-hundreds of entries, and
+  // serializeWorld() stores the whole log in every save — saves grew
+  // until localStorage quota failures silently stopped persistence.
+  // Approach chosen: coalesce consecutive stamps of one stroke. If
+  // the last entry is the same edit (tool, radius, strength, vegType)
+  // and this stamp's center is within 1 cell of it, the stamp folds
+  // into that entry as a repeat count (n) instead of a new entry.
+  // Why this preserves the identity model: the world's identity is
+  // seed + ordered edit log (spec §5.4), and what must survive
+  // save/reload exactly is the FIELD STACK — serializeWorld stores
+  // the fields themselves, and worldHash covers fields + clock +
+  // RNG state, never the log. Coalescing changes only the journal's
+  // granularity (one entry per distinguishable edit, n = how many
+  // stamps landed there), not the fields, the tick order, or any
+  // RNG draw — so determinism and save/reload identity are intact,
+  // while a stroke's log cost drops from per-pointermove to
+  // per-distinguishable-edit.
+  var lastLog = w.editLog[w.editLog.length - 1];
+  if (lastLog && lastLog.tool === tool && lastLog.r === radius && lastLog.s === strength
+      && lastLog.v === (vegType || 0)
+      && Math.abs(lastLog.x - cx) <= 1 && Math.abs(lastLog.y - cy) <= 1) {
+    lastLog.n = (lastLog.n || 1) + 1;
+    lastLog.t = w.tick; // the stroke's latest stamp time
+  } else {
+    w.editLog.push({ t: w.tick, tool: tool, x: cx, y: cy, r: radius, s: strength, v: vegType || 0, n: 1 });
+  }
 }
 
 // FNV-1a hash over the quantized field stack + clock + RNG state.
@@ -638,16 +682,45 @@ function fitCamera() {
 }
 function resize() {
   var dpr = Math.min(window.devicePixelRatio || 1, 2);
+  var pw = canvas.width, ph = canvas.height;
   canvas.width = Math.floor(window.innerWidth * dpr);
   canvas.height = Math.floor(window.innerHeight * dpr);
-  if (!resize.done) { fitCamera(); resize.done = true; }
+  if (!resize.done) { fitCamera(); resize.done = true; dirty = true; return; }
+  // Refit policy (Copilot audit fix, Dec 22, 2026): the old code
+  // fitted the camera exactly once, so rotating the phone left the
+  // world framed for the old viewport. But refitting on EVERY
+  // resize would also fire on mobile URL-bar show/hide (a small
+  // height-only change) and throw away the user's zoom/pan.
+  // Judgment: refit when the viewport's shape changes materially
+  // (aspect ratio shifts by more than 25% — a rotation swings it
+  // by ~4x, a URL bar by ~10-15%) or when the world would be
+  // clipped entirely offscreen. Otherwise preserve the view, only
+  // re-clamping offsets so at least part of the world stays visible.
+  var aspectChanged = pw > 0 && ph > 0 &&
+    Math.abs((canvas.width / canvas.height) / (pw / ph) - 1) > 0.25;
+  var ws = N * cam.scale;
+  var offscreen = cam.ox + ws <= 0 || cam.oy + ws <= 0 || cam.ox >= canvas.width || cam.oy >= canvas.height;
+  if (aspectChanged || offscreen) {
+    fitCamera();
+  } else {
+    // Keep at least ~20% of the world in frame on each axis: the
+    // world's far edge may not pass 20% of the viewport, and its
+    // near edge may not pass 80% of the viewport.
+    cam.ox = clamp(cam.ox, 0.2 * canvas.width - ws, 0.8 * canvas.width);
+    cam.oy = clamp(cam.oy, 0.2 * canvas.height - ws, 0.8 * canvas.height);
+  }
   dirty = true;
 }
 window.addEventListener('resize', resize);
 resize();
 
 function saveWorld() {
-  try { localStorage.setItem(SAVE_KEY, serializeWorld(world)); } catch (e) { /* storage full/unavailable: the world lives in memory */ }
+  // Copilot audit fix (Dec 22, 2026): clear dirty ONLY after a
+  // successful write. Previously dirty was never cleared, so the
+  // 5-second timer re-serialized the full world forever, changed or
+  // not. A failed save leaves dirty set, so the timer retries.
+  try { localStorage.setItem(SAVE_KEY, serializeWorld(world)); dirty = false; }
+  catch (e) { /* storage full/unavailable: the world lives in memory; dirty stays set */ }
 }
 var saveTimer = 0;
 setInterval(function () { if (dirty) saveWorld(); }, 5000);
@@ -759,13 +832,30 @@ function refreshHud() {
 
 // ---------- input: camera + brushes ----------
 var pointers = new Map();
-var lastPinch = 0, painting = false, lastCell = null;
+var lastPinch = 0, lastPinchMid = null, painting = false, lastCell = null;
 
 function toCell(ev) {
   var rect = canvas.getBoundingClientRect();
   var dpr = canvas.width / rect.width;
   var px = (ev.clientX - rect.left) * dpr, py = (ev.clientY - rect.top) * dpr;
   return { cx: (px - cam.ox) / cam.scale, cy: (py - cam.oy) / cam.scale, px: px, py: py };
+}
+// Anchored zoom (Copilot audit fix, Dec 22, 2026): scale around a
+// canvas-pixel point (px, py) so the world point under it stays
+// under it. The scale is clamped FIRST and offsets are computed
+// from the effective (clamped) factor, so hitting a zoom limit
+// never makes the view slide. Used by pinch and mouse wheel alike.
+function zoomAt(px, py, f) {
+  var ns = clamp(cam.scale * f, canvas.width / N * 0.6, 42);
+  var k = ns / cam.scale;
+  cam.ox = px - (px - cam.ox) * k;
+  cam.oy = py - (py - cam.oy) * k;
+  cam.scale = ns;
+}
+function clientToCanvasPx(clientX, clientY) {
+  var rect = canvas.getBoundingClientRect();
+  var dpr = canvas.width / rect.width;
+  return { px: (clientX - rect.left) * dpr, py: (clientY - rect.top) * dpr };
 }
 function stampAt(cell) {
   var strength = tool === 'raise' || tool === 'lower' ? 0.85 : 1;
@@ -792,11 +882,16 @@ canvas.addEventListener('pointermove', function (ev) {
   if (pointers.size === 2) {
     var pts = Array.from(pointers.values());
     var dist = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
-    if (lastPinch > 0) {
-      var f = dist / lastPinch;
-      cam.scale = clamp(cam.scale * f, canvas.width / N * 0.6, 42);
+    var mid = clientToCanvasPx((pts[0].x + pts[1].x) / 2, (pts[0].y + pts[1].y) / 2);
+    if (lastPinch > 0 && lastPinchMid) {
+      // Two-finger pan first (the midpoint moved), then scale
+      // anchored at the midpoint, so the world point between the
+      // fingers stays between the fingers (Copilot audit fix).
+      cam.ox += mid.px - lastPinchMid.px;
+      cam.oy += mid.py - lastPinchMid.py;
+      zoomAt(mid.px, mid.py, dist / lastPinch);
     }
-    lastPinch = dist; painting = false;
+    lastPinch = dist; lastPinchMid = mid; painting = false;
     return;
   }
   if (painting) { stampAt(toCell(ev)); return; }
@@ -807,7 +902,7 @@ canvas.addEventListener('pointermove', function (ev) {
 });
 function endPointer(ev) {
   pointers.delete(ev.pointerId);
-  if (pointers.size < 2) lastPinch = 0;
+  if (pointers.size < 2) { lastPinch = 0; lastPinchMid = null; }
   if (pointers.size === 0) { painting = false; saveWorld(); }
 }
 canvas.addEventListener('pointerup', endPointer);
@@ -815,8 +910,8 @@ canvas.addEventListener('pointercancel', endPointer);
 canvas.addEventListener('dblclick', function () { fitCamera(); });
 canvas.addEventListener('wheel', function (ev) {
   ev.preventDefault();
-  var f = ev.deltaY < 0 ? 1.12 : 0.89;
-  cam.scale = clamp(cam.scale * f, canvas.width / N * 0.6, 42);
+  var p = clientToCanvasPx(ev.clientX, ev.clientY);
+  zoomAt(p.px, p.py, ev.deltaY < 0 ? 1.12 : 0.89); // anchored at the cursor, same as pinch
 }, { passive: false });
 
 // ---------- inspect card (spec §6.4) ----------
@@ -871,13 +966,13 @@ document.getElementById('newWorldBtn').addEventListener('click', function () {
   var seed = s.trim() === '' ? (Date.now() % 2147483647) >>> 0 : emHashStr(s.trim());
   world = createWorld({ seed: seed, mode: 'continent' });
   N = world.size; off.width = N; off.height = N; img = offCtx.createImageData(N, N);
-  fitCamera(); saveWorld(); refreshHud(); dirty = true;
+  fitCamera(); dirty = true; saveWorld(); refreshHud();
 });
 document.getElementById('blankBtn').addEventListener('click', function () {
   if (!window.confirm('Start a blank, flat world? The current world is replaced.')) return;
   world = createWorld({ seed: (Date.now() % 2147483647) >>> 0, mode: 'blank' });
   N = world.size; off.width = N; off.height = N; img = offCtx.createImageData(N, N);
-  fitCamera(); saveWorld(); refreshHud(); dirty = true;
+  fitCamera(); dirty = true; saveWorld(); refreshHud();
 });
 
 // ---------- main loop ----------

@@ -1,0 +1,905 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+<meta name="referrer" content="no-referrer">
+<title>Emergence — Living Land</title>
+<style>
+  * { box-sizing:border-box; margin:0; padding:0; }
+  html, body { height:100%; overflow:hidden; background:#0b1410; }
+  body {
+    font-family: Georgia, 'Times New Roman', serif;
+    color:#e9f2e4;
+    -webkit-user-select:none; user-select:none; -webkit-touch-callout:none;
+    -webkit-tap-highlight-color: transparent;
+    touch-action:none;
+  }
+  #world { position:fixed; inset:0; width:100%; height:100%; display:block; background:#0e1a24; }
+
+  .glass {
+    background:rgba(10,22,16,.78);
+    border:1px solid rgba(148,210,160,.28);
+    border-radius:14px;
+    backdrop-filter: blur(8px);
+    -webkit-backdrop-filter: blur(8px);
+    box-shadow:0 6px 24px rgba(0,0,0,.45);
+  }
+  #hud {
+    position:fixed; top:calc(8px + env(safe-area-inset-top)); left:10px; right:10px;
+    display:flex; justify-content:space-between; align-items:flex-start; pointer-events:none; z-index:5;
+  }
+  #titleCard { padding:9px 14px 8px; pointer-events:auto; max-width:62vw; }
+  #titleCard h1 { font-size:19px; letter-spacing:.22em; font-weight:600; color:#cfe8c8; }
+  #titleCard h1 .dot { color:#7fd069; }
+  #ageLine { font-size:12.5px; color:#a9c39a; margin-top:2px; font-style:italic; }
+  #seedLine { font-size:10.5px; color:#7d9271; margin-top:1px; letter-spacing:.08em; }
+  #lensBar { display:flex; gap:4px; padding:5px; pointer-events:auto; }
+  .lensBtn {
+    font-family:inherit; font-size:12px; color:#b9cdb0; background:transparent; border:1px solid transparent;
+    border-radius:9px; padding:7px 10px; min-height:36px; cursor:pointer;
+  }
+  .lensBtn.on { background:rgba(127,208,105,.18); border-color:rgba(127,208,105,.5); color:#eaffdf; }
+
+  #inspectCard {
+    position:fixed; left:10px; right:10px; z-index:4;
+    bottom:calc(150px + env(safe-area-inset-bottom));
+    padding:10px 14px; font-size:13.5px; line-height:1.45; color:#dcebd2;
+    display:none;
+  }
+  #inspectCard b { color:#aee29b; font-weight:600; }
+  #inspectCard .closeX { float:right; color:#8aa87e; font-size:16px; padding:0 2px; cursor:pointer; }
+
+  #bottomBar {
+    position:fixed; left:0; right:0; bottom:0; z-index:6;
+    padding:8px 10px 34px; padding-bottom:max(34px, calc(10px + env(safe-area-inset-bottom)));
+    background:linear-gradient(to top, rgba(6,14,10,.92) 68%, rgba(6,14,10,0));
+  }
+  #timeBar { display:flex; align-items:center; gap:6px; margin-bottom:8px; }
+  .tBtn {
+    font-family:inherit; font-size:15px; color:#cfe3c2; background:rgba(16,34,24,.85);
+    border:1px solid rgba(148,210,160,.3); border-radius:11px; min-width:48px; min-height:44px; cursor:pointer; padding:0 10px;
+  }
+  .tBtn.on { background:rgba(127,208,105,.25); border-color:#7fd069; color:#f2ffe9; }
+  #clockRead { font-size:12.5px; color:#a9c39a; font-style:italic; margin-left:4px; flex:1; }
+  .miniBtn {
+    font-family:inherit; font-size:11.5px; color:#9db892; background:rgba(16,34,24,.85);
+    border:1px solid rgba(148,210,160,.22); border-radius:10px; min-height:44px; padding:0 10px; cursor:pointer;
+  }
+  #toolDock { display:flex; gap:6px; overflow-x:auto; padding-bottom:2px; scrollbar-width:none; }
+  #toolDock::-webkit-scrollbar { display:none; }
+  .tool {
+    flex:0 0 auto; width:64px; min-height:58px; border-radius:13px; cursor:pointer;
+    background:rgba(16,34,24,.88); border:1px solid rgba(148,210,160,.25); color:#c4dab6;
+    font-family:inherit; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:2px;
+  }
+  .tool .ic { font-size:19px; line-height:1; }
+  .tool .lb { font-size:10px; letter-spacing:.04em; }
+  .tool.on { background:rgba(127,208,105,.28); border-color:#7fd069; color:#f4ffec; }
+  #brushRow { display:flex; align-items:center; gap:10px; margin-top:8px; padding:0 2px; }
+  #brushRow label { font-size:11.5px; color:#9db892; letter-spacing:.05em; }
+  #brushSize { flex:1; accent-color:#7fd069; height:28px; }
+  #brushVal { font-size:11.5px; color:#cfe3c2; min-width:30px; text-align:right; }
+  @media (prefers-reduced-motion: reduce) { * { transition:none !important; } }
+</style>
+</head>
+<body>
+<canvas id="world"></canvas>
+
+<div id="hud">
+  <div id="titleCard" class="glass">
+    <h1>EMERGENCE <span class="dot">●</span></h1>
+    <div id="ageLine">Year 1 · Spring</div>
+    <div id="seedLine">EMRG-000000</div>
+  </div>
+  <div id="lensBar" class="glass">
+    <button class="lensBtn on" data-lens="living">Living</button>
+    <button class="lensBtn" data-lens="elevation">Elevation</button>
+    <button class="lensBtn" data-lens="moisture">Moisture</button>
+  </div>
+</div>
+
+<div id="inspectCard" class="glass"><span class="closeX" id="inspectClose">✕</span><span id="inspectBody"></span></div>
+
+<div id="bottomBar">
+  <div id="timeBar">
+    <button class="tBtn on" data-speed="0" title="Pause">⏸</button>
+    <button class="tBtn" data-speed="1" title="Normal speed">▶</button>
+    <button class="tBtn" data-speed="10" title="Ten times speed">⏩</button>
+    <span id="clockRead">the world is still</span>
+    <button class="miniBtn" id="newWorldBtn">New continent</button>
+    <button class="miniBtn" id="blankBtn">Blank</button>
+  </div>
+  <div id="toolDock">
+    <button class="tool on" data-tool="inspect"><span class="ic">◎</span><span class="lb">Look</span></button>
+    <button class="tool" data-tool="raise"><span class="ic">▲</span><span class="lb">Raise</span></button>
+    <button class="tool" data-tool="lower"><span class="ic">▼</span><span class="lb">Lower</span></button>
+    <button class="tool" data-tool="smooth"><span class="ic">≈</span><span class="lb">Smooth</span></button>
+    <button class="tool" data-tool="water"><span class="ic">💧</span><span class="lb">Water</span></button>
+    <button class="tool" data-tool="dry"><span class="ic">☀</span><span class="lb">Dry</span></button>
+    <button class="tool" data-tool="seedGrass"><span class="ic">🌱</span><span class="lb">Grass</span></button>
+    <button class="tool" data-tool="seedTree"><span class="ic">🌲</span><span class="lb">Forest</span></button>
+  </div>
+  <div id="brushRow">
+    <label>BRUSH</label>
+    <input type="range" id="brushSize" min="2" max="16" step="1" value="7">
+    <span id="brushVal">7</span>
+  </div>
+</div>
+
+<script>
+/*__SIM_CORE_BEGIN__*/
+// ============================================================
+// EMERGENCE — Stage 1 simulation core ("Living Land").
+// Pure, deterministic, DOM-free. One seeded RNG (mulberry32)
+// drives every stochastic event in the simulation. The test
+// suite extracts and runs THIS exact code from the shipped
+// file — never a re-typed variant.
+// Fields per cell (structure-of-arrays, spec §3.0 / §5.1):
+//   elevation, waterDepth, moisture, temperature, vegetation,
+//   vegType (0 none, 1 grass, 2 broadleaf), biomass, soil,
+//   snowIce, sediment.
+// Tick order is fixed (spec §5.4): Climate -> Hydrology ->
+// Ecology (daily) -> Geology-lite (daily).
+// ============================================================
+
+function emHashStr(s) {
+  var h = 2166136261 >>> 0;
+  for (var i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619); }
+  return h >>> 0;
+}
+
+// mulberry32 — the one seeded RNG (spec §5.4 decision, Stage 1).
+function RNG(seed) { this.state = (seed >>> 0) || 1; }
+RNG.prototype.next = function () {
+  var t = this.state = (this.state + 0x6D2B79F5) >>> 0;
+  t = Math.imul(t ^ (t >>> 15), t | 1);
+  t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+};
+RNG.prototype.range = function (a, b) { return a + this.next() * (b - a); };
+
+// Deterministic value noise (hash-lattice; consumes no RNG state,
+// so render-time and gen-time noise can never desync a replay).
+function latticeHash(ix, iy, seed) {
+  var h = Math.imul(ix | 0, 374761393) + Math.imul(iy | 0, 668265263) + Math.imul(seed | 0, 974634211);
+  h = Math.imul(h ^ (h >>> 13), 1274126177);
+  return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
+}
+function valueNoise(x, y, seed) {
+  var ix = Math.floor(x), iy = Math.floor(y), fx = x - ix, fy = y - iy;
+  var sx = fx * fx * (3 - 2 * fx), sy = fy * fy * (3 - 2 * fy);
+  var a = latticeHash(ix, iy, seed), b = latticeHash(ix + 1, iy, seed);
+  var c = latticeHash(ix, iy + 1, seed), d = latticeHash(ix + 1, iy + 1, seed);
+  return a + (b - a) * sx + (c - a) * sy + (a - b - c + d) * sx * sy;
+}
+function fbm(x, y, seed, oct) {
+  var v = 0, amp = 0.5, f = 1, sum = 0;
+  for (var o = 0; o < oct; o++) { v += amp * valueNoise(x * f, y * f, seed + o * 101); sum += amp; amp *= 0.5; f *= 2.03; }
+  return v / sum;
+}
+function clamp(v, a, b) { return v < a ? a : (v > b ? b : v); }
+function lerp(a, b, t) { return a + (b - a) * t; }
+// Envelope ramp: 0 at/below a, rises to 1 at b, holds to c, falls to 0 at d.
+function ramp(v, a, b, c, d) {
+  if (v <= a || v >= d) return 0;
+  if (v >= b && v <= c) return 1;
+  if (v < b) return (v - a) / (b - a);
+  return (d - v) / (d - c);
+}
+
+var NB8 = [[-1,-1],[0,-1],[1,-1],[-1,0],[1,0],[-1,1],[0,1],[1,1]]; // fixed order = deterministic tie-breaks
+
+function grassFit(moisture, temp, waterDepth) {
+  if (waterDepth > 0.35) return 0;
+  return Math.min(ramp(moisture, 0.10, 0.28, 0.92, 1.01), ramp(temp, -6, 2, 33, 42));
+}
+function treeFit(moisture, temp, soil, waterDepth) {
+  if (waterDepth > 0.35) return 0;
+  return Math.min(
+    ramp(moisture, 0.30, 0.48, 0.95, 1.02),
+    ramp(temp, -2, 6, 29, 38),
+    ramp(soil, 0.12, 0.35, 1.01, 1.02));
+}
+
+function createWorld(opts) {
+  opts = opts || {};
+  var N = opts.size || 128;
+  var seed = (opts.seed == null ? 20261222 : opts.seed) >>> 0;
+  var mode = opts.mode || 'continent';
+  var w = {
+    size: N, seed: seed, mode: mode, tick: 0,
+    rng: new RNG(seed ^ 0x9E3779B9),
+    params: { climate: opts.climate !== false, evap: 1, infil: 1, moistureDecay: 1 },
+    elevation: new Float32Array(N * N),
+    waterDepth: new Float32Array(N * N),
+    moisture: new Float32Array(N * N),
+    temperature: new Float32Array(N * N),
+    vegetation: new Float32Array(N * N),
+    vegType: new Uint8Array(N * N),
+    biomass: new Float32Array(N * N),
+    soil: new Float32Array(N * N),
+    snowIce: new Float32Array(N * N),
+    sediment: new Float32Array(N * N),
+    _delta: new Float32Array(N * N),
+    fronts: [],
+    editLog: []
+  };
+  if (mode === 'continent') generateContinent(w); else generateBlank(w);
+  computeTemperature(w);
+  return w;
+}
+
+function generateBlank(w) {
+  var N = w.size, seed = w.seed;
+  for (var y = 0; y < N; y++) for (var x = 0; x < N; x++) {
+    var i = y * N + x;
+    w.elevation[i] = 6 + fbm(x / N * 4, y / N * 4, seed + 31, 3) * 1.6;
+    w.moisture[i] = 0.4;
+    w.soil[i] = 0.45;
+  }
+}
+
+function generateContinent(w) {
+  var N = w.size, seed = w.seed, rng = w.rng;
+  var cx = N / 2, cy = N / 2, maxD = Math.sqrt(cx * cx + cy * cy);
+  var i, x, y;
+  for (y = 0; y < N; y++) for (x = 0; x < N; x++) {
+    i = y * N + x;
+    var nx = x / N, ny = y / N;
+    var d = Math.sqrt((x - cx) * (x - cx) + (y - cy) * (y - cy)) / maxD; // 0 center, 1 corner
+    var base = fbm(nx * 5, ny * 5, seed, 5);
+    var ridgeN = 1 - Math.abs(2 * fbm(nx * 3 + 9.3, ny * 3 + 4.1, seed + 7, 4) - 1);
+    var ridge = ridgeN * ridgeN;
+    var e = -20 + Math.pow(base, 1.25) * 62 + ridge * ridge * 34 * clamp(base * 1.6 - 0.25, 0, 1);
+    e -= Math.pow(clamp((d - 0.55) / 0.45, 0, 1), 2) * 46; // island falloff into ocean
+    w.elevation[i] = e;
+    if (e < 0) w.waterDepth[i] = -e; // the sea is pooled water in the low land
+    w.moisture[i] = clamp(0.30 + fbm(nx * 6 + 3, ny * 6, seed + 53, 3) * 0.35 + (e < 2 ? 0.25 : 0), 0, 1);
+    w.soil[i] = clamp(0.18 + fbm(nx * 7, ny * 7 + 2, seed + 91, 3) * 0.3 + (e > 0 && e < 25 ? 0.22 : 0), 0, 1);
+  }
+  // First life, placed by the same envelopes the ecology will enforce.
+  for (y = 0; y < N; y++) for (x = 0; x < N; x++) {
+    i = y * N + x;
+    if (w.elevation[i] <= 0.2 || w.waterDepth[i] > 0.3) continue;
+    var t = approxTemp(w, x, y);
+    var tf = treeFit(w.moisture[i], t, w.soil[i], 0);
+    var gf = grassFit(w.moisture[i], t, 0);
+    var r = rng.next();
+    if (tf > 0.55 && r < 0.38) { w.vegType[i] = 2; w.vegetation[i] = 0.45 + rng.next() * 0.4; }
+    else if (gf > 0.35 && r < 0.62) { w.vegType[i] = 1; w.vegetation[i] = 0.35 + rng.next() * 0.4; }
+    w.biomass[i] = w.vegetation[i] * (w.vegType[i] === 2 ? 2.5 : 1);
+  }
+  // A few opening weather fronts so the first minutes already rain.
+  for (var f = 0; f < 3; f++) spawnFront(w, true);
+}
+
+function approxTemp(w, x, y) {
+  var i = y * w.size + x;
+  return 25 - (y / w.size) * 9 - w.elevation[i] * 0.16 + seasonalTerm(w) + diurnalTerm(w);
+}
+function dayOfYear(w) { return Math.floor(w.tick / 24) % 365; }
+function hourOfDay(w) { return w.tick % 24; }
+function seasonalTerm(w) { return Math.sin((dayOfYear(w) - 80) / 365 * Math.PI * 2) * 5.5; }
+function diurnalTerm(w) {
+  var h = hourOfDay(w);
+  return Math.sin((h - 6) / 24 * Math.PI * 2) * 3.6 - 1.2; // warmest mid-afternoon, coldest before dawn
+}
+function tempNoiseField(w) {
+  // Static per-cell temperature grain: a pure function of seed and
+  // position, computed once and cached (never RNG state).
+  if (w._tempNoise && w._tempNoise.length === w.size * w.size) return w._tempNoise;
+  var N = w.size, arr = new Float32Array(N * N);
+  for (var y = 0; y < N; y++) for (var x = 0; x < N; x++) {
+    arr[y * N + x] = (valueNoise(x * 0.08, y * 0.08, w.seed + 777) - 0.5) * 1.6;
+  }
+  w._tempNoise = arr;
+  return arr;
+}
+function computeTemperature(w) {
+  var N = w.size, grain = tempNoiseField(w);
+  var seas = seasonalTerm(w), diu = diurnalTerm(w);
+  for (var y = 0; y < N; y++) for (var x = 0; x < N; x++) {
+    var i = y * N + x;
+    // Latitude band - altitude lapse rate + sun terms (spec §3.3).
+    w.temperature[i] = 25 - (y / N) * 9 - w.elevation[i] * 0.16 + seas + diu + grain[i];
+    if (w.waterDepth[i] > 0.5) w.temperature[i] += (16 - w.temperature[i]) * 0.25; // water moderates
+  }
+}
+function windAngle(w) { return 0.7 + Math.sin(dayOfYear(w) / 365 * Math.PI * 2) * 0.65; } // prevailing, seasonally veering
+
+function spawnFront(w, anywhere) {
+  var rng = w.rng, N = w.size;
+  var wa = windAngle(w);
+  var fx, fy;
+  if (anywhere) { fx = rng.range(N * 0.15, N * 0.85); fy = rng.range(N * 0.15, N * 0.85); }
+  else {
+    // Enter from the upwind edge so weather arrives like weather.
+    var edge = Math.floor(rng.next() * 4);
+    var along = rng.range(0, N);
+    if (edge === 0) { fx = 0; fy = along; } else if (edge === 1) { fx = N - 1; fy = along; }
+    else if (edge === 2) { fx = along; fy = 0; } else { fx = along; fy = N - 1; }
+  }
+  w.fronts.push({
+    x: fx, y: fy,
+    vx: Math.cos(wa) * rng.range(0.10, 0.22), vy: Math.sin(wa) * rng.range(0.10, 0.22),
+    r: rng.range(16, 30), humidity: rng.range(0.55, 1.0), life: Math.floor(rng.range(240, 620))
+  });
+}
+
+function climateTick(w) {
+  var N = w.size, rng = w.rng;
+  // Fronts drift, age, dissipate; new ones arrive at the upwind edge.
+  for (var fi = w.fronts.length - 1; fi >= 0; fi--) {
+    var f = w.fronts[fi];
+    f.x += f.vx; f.y += f.vy; f.life--;
+    if (f.life <= 0 || f.x < -f.r || f.x > N + f.r || f.y < -f.r || f.y > N + f.r) w.fronts.splice(fi, 1);
+  }
+  if (w.fronts.length < 5 && rng.next() < 0.024) spawnFront(w, false);
+  computeTemperature(w);
+  // Precipitation: humidity converts where air is forced uphill
+  // (orographic lift) and weakly anywhere a front is saturated.
+  var wa = windAngle(w), ux = Math.cos(wa), uy = Math.sin(wa);
+  for (fi = 0; fi < w.fronts.length; fi++) {
+    f = w.fronts[fi];
+    var x0 = Math.max(0, Math.floor(f.x - f.r)), x1 = Math.min(N - 1, Math.ceil(f.x + f.r));
+    var y0 = Math.max(0, Math.floor(f.y - f.r)), y1 = Math.min(N - 1, Math.ceil(f.y + f.r));
+    for (var y = y0; y <= y1; y++) for (var x = x0; x <= x1; x++) {
+      var dx = x - f.x, dy = y - f.y, dist = Math.sqrt(dx * dx + dy * dy);
+      if (dist > f.r) continue;
+      var fall = 1 - dist / f.r;
+      var i = y * N + x;
+      var upX = clamp(Math.round(x - ux * 4), 0, N - 1), upY = clamp(Math.round(y - uy * 4), 0, N - 1);
+      var lift = Math.max(0, w.elevation[i] - w.elevation[upY * N + upX]);
+      var rain = f.humidity * fall * (0.020 + lift * 0.006);
+      if (rain <= 0.0004) continue;
+      if (w.temperature[i] < 0.5) { w.snowIce[i] = clamp(w.snowIce[i] + rain * 0.7, 0, 1); }
+      else { w.waterDepth[i] += rain; }
+      w.moisture[i] = clamp(w.moisture[i] + rain * 0.9, 0, 1);
+      f.humidity -= rain * 0.004; // the front spends itself on the slope: the lee side gets less
+    }
+  }
+  // Snowmelt.
+  for (var j = 0; j < N * N; j++) {
+    if (w.snowIce[j] > 0 && w.temperature[j] > 2) {
+      var melt = Math.min(w.snowIce[j], 0.012);
+      w.snowIce[j] -= melt; w.waterDepth[j] += melt * 0.4; w.moisture[j] = clamp(w.moisture[j] + melt * 0.3, 0, 1);
+    }
+  }
+}
+
+// Hydrology (spec §3.2): D8 steepest-descent flow on water surface
+// (elevation + waterDepth). Water NEVER flows uphill: a transfer
+// happens only toward a strictly lower surface. Pooling is what
+// depressions do; lakes are never placed as objects.
+function hydroTick(w) {
+  var N = w.size, el = w.elevation, wd = w.waterDepth;
+  // Transfers apply in place, in fixed index order (spec §5.4).
+  // Each transfer is capped at 0.22 x the surface drop, which makes
+  // every single transfer strictly reduce the water's total
+  // potential energy — water cannot gain height or energy from flow.
+  for (var y = 0; y < N; y++) for (var x = 0; x < N; x++) {
+    var i = y * N + x, water = wd[i];
+    if (water <= 0.005) continue;
+    var surf = el[i] + water;
+    var bestJ = -1, bestSurf = surf;
+    for (var k = 0; k < 8; k++) {
+      var nx = x + NB8[k][0], ny = y + NB8[k][1];
+      if (nx < 0 || ny < 0 || nx >= N || ny >= N) continue;
+      var j = ny * N + nx, s = el[j] + wd[j];
+      if (s < bestSurf - 1e-6) { bestSurf = s; bestJ = j; }
+    }
+    if (bestJ < 0) continue; // pooled: no lower neighbor
+    var move = Math.min(water * 0.45, (surf - bestSurf) * 0.22);
+    if (move <= 0) continue;
+    wd[i] -= move; wd[bestJ] += move;
+    if (move > 0.04 && w.sediment[i] > 0) { // flow carries a little loose sediment with it
+      var sed = Math.min(w.sediment[i], move * 0.01);
+      w.sediment[i] -= sed; w.sediment[bestJ] += sed;
+    }
+  }
+  // Infiltration (water -> soil moisture) and evaporation, once per
+  // call. Infiltration is a soil process: it drinks shallow water
+  // readily but only seeps under deep open water, and evaporation
+  // is slow — together they let seas and lakes persist for seasons
+  // while puddles and streams soak away in days.
+  var evapK = 0.00012 * w.params.evap, infilK = 0.016 * w.params.infil;
+  for (var n = 0; n < N * N; n++) {
+    if (wd[n] > 0) {
+      var rate = infilK * (0.4 + w.soil[n]);
+      if (wd[n] > 0.35) rate = Math.min(rate, 0.0012);
+      rate *= (1 - w.moisture[n] * 0.92); // saturated ground stops drinking
+      var inf = Math.min(wd[n], rate);
+      wd[n] -= inf; w.moisture[n] = clamp(w.moisture[n] + inf * 0.85, 0, 1);
+      var ev = wd[n] * evapK * clamp((w.temperature[n] + 5) / 25, 0.15, 1.6)
+        * clamp(1.2 / (wd[n] + 0.3), 0.22, 1); // deep bodies lose proportionally less
+      wd[n] -= ev;
+    }
+  }
+}
+
+// Ecology (spec §3.4, Stage-1 lite): grass + broadleaf. Growth toward
+// an envelope-set carrying capacity; spread to neighbors by seed;
+// drowning, drought and cold act through the same envelopes.
+function ecologyDay(w) {
+  var N = w.size, rng = w.rng;
+  for (var y = 0; y < N; y++) for (var x = 0; x < N; x++) {
+    var i = y * N + x, type = w.vegType[i];
+    if (type === 0) { w.biomass[i] *= 0.92; continue; }
+    var fit = type === 1
+      ? grassFit(w.moisture[i], w.temperature[i], w.waterDepth[i])
+      : treeFit(w.moisture[i], w.temperature[i], w.soil[i], w.waterDepth[i]);
+    var v = w.vegetation[i];
+    v += (fit - v) * (fit >= v ? 0.10 : 0.28); // decline outruns growth: drought bites fast
+    if (w.waterDepth[i] > 0.6) v *= 0.72; // prolonged deep water drowns land plants
+    if (v < 0.03) { w.vegetation[i] = 0; w.vegType[i] = 0; w.biomass[i] *= 0.5; continue; }
+    w.vegetation[i] = v;
+    w.biomass[i] = v * (type === 2 ? 2.5 : 1.0);
+    if (w.moisture[i] > 0.2) { // roots + litter build soil, capped on steep slopes
+      var slope = Math.abs(w.elevation[i] - w.elevation[y * N + clamp(x + 1, 0, N - 1)]);
+      var cap = clamp(1 - slope * 0.10, 0.15, 1);
+      w.soil[i] = Math.min(cap, w.soil[i] + 0.004 * v);
+    }
+    // Transpiration: a living cell drinks a little of its own moisture.
+    w.moisture[i] = clamp(w.moisture[i] - 0.006 * v * w.params.moistureDecay, 0, 1);
+    // Seed spread: mature cells seed bare neighbors; establishment
+    // still obeys the envelope at the landing cell.
+    if (v > 0.5) {
+      for (var k = 0; k < 8; k++) {
+        var nx = x + NB8[k][0], ny = y + NB8[k][1];
+        if (nx < 0 || ny < 0 || nx >= N || ny >= N) continue;
+        var j = ny * N + nx;
+        if (w.vegType[j] !== 0) continue;
+        if (rng.next() > 0.055) continue;
+        var jFit = type === 1
+          ? grassFit(w.moisture[j], w.temperature[j], w.waterDepth[j])
+          : treeFit(w.moisture[j], w.temperature[j], w.soil[j], w.waterDepth[j]);
+        if (jFit > 0.25) { w.vegType[j] = type; w.vegetation[j] = 0.10; }
+      }
+    }
+  }
+  // Moisture diffusion + slow drying (the field everything reads).
+  var src = w.moisture, tmp = w._delta;
+  for (var yy = 0; yy < N; yy++) for (var xx = 0; xx < N; xx++) {
+    var ii = yy * N + xx, sum = 0, cnt = 0;
+    for (var q = 0; q < 8; q++) {
+      var ax = xx + NB8[q][0], ay = yy + NB8[q][1];
+      if (ax < 0 || ay < 0 || ax >= N || ay >= N) continue;
+      sum += src[ay * N + ax]; cnt++;
+    }
+    tmp[ii] = src[ii] + (sum / cnt - src[ii]) * 0.05;
+  }
+  for (var z = 0; z < N * N; z++) w.moisture[z] = clamp(tmp[z] * (1 - 0.0035 * w.params.moistureDecay), 0, 1);
+}
+
+// Geology-lite (spec §3.1): loose sediment settles into elevation;
+// bare wet ground slowly becomes soil.
+function geologyDay(w) {
+  var N = w.size;
+  for (var i = 0; i < N * N; i++) {
+    if (w.sediment[i] > 0.001) { w.elevation[i] += w.sediment[i] * 0.02; w.sediment[i] *= 0.98; }
+    if (w.vegType[i] === 0 && w.moisture[i] > 0.35 && w.waterDepth[i] < 0.2) {
+      w.soil[i] = Math.min(0.85, w.soil[i] + 0.0015);
+    }
+  }
+}
+
+// One simulation hour. Fixed layer order (spec §5.4).
+function tickWorld(w) {
+  w.tick++;
+  if (w.params.climate) climateTick(w); else computeTemperature(w);
+  hydroTick(w); hydroTick(w);
+  if (w.tick % 24 === 0) { ecologyDay(w); geologyDay(w); }
+}
+
+// User placements (spec §6.2). Every brush outcome is mediated by
+// the simulation afterwards; the brush only edits fields, and the
+// edit is appended to the world's ordered edit log (spec §5.4).
+function applyBrush(w, tool, cx, cy, radius, strength, vegType) {
+  var N = w.size;
+  var x0 = Math.max(0, Math.floor(cx - radius)), x1 = Math.min(N - 1, Math.ceil(cx + radius));
+  var y0 = Math.max(0, Math.floor(cy - radius)), y1 = Math.min(N - 1, Math.ceil(cy + radius));
+  for (var y = y0; y <= y1; y++) for (var x = x0; x <= x1; x++) {
+    var dx = x - cx, dy = y - cy, d = Math.sqrt(dx * dx + dy * dy);
+    if (d > radius) continue;
+    var fall = 1 - d / (radius + 0.001);
+    fall = fall * fall * (3 - 2 * fall);
+    var i = y * N + x;
+    if (tool === 'raise') w.elevation[i] += strength * fall;
+    else if (tool === 'lower') w.elevation[i] -= strength * fall;
+    else if (tool === 'smooth') {
+      var sum = 0, cnt = 0;
+      for (var k = 0; k < 8; k++) {
+        var nx = x + NB8[k][0], ny = y + NB8[k][1];
+        if (nx < 0 || ny < 0 || nx >= N || ny >= N) continue;
+        sum += w.elevation[ny * N + nx]; cnt++;
+      }
+      if (cnt) w.elevation[i] = lerp(w.elevation[i], sum / cnt, 0.35 * fall + 0.05);
+    }
+    else if (tool === 'water') w.waterDepth[i] += strength * 0.22 * fall;
+    else if (tool === 'dry') { w.waterDepth[i] = Math.max(0, w.waterDepth[i] - strength * 0.3 * fall); w.moisture[i] = clamp(w.moisture[i] - 0.1 * fall, 0, 1); }
+    else if (tool === 'seed') {
+      // Seeding is an event, not a guarantee: establishment and
+      // survival are the ecology's business (spec §6.2).
+      if (w.waterDepth[i] < 0.3) { w.vegType[i] = vegType || 1; w.vegetation[i] = Math.max(w.vegetation[i], 0.18); }
+    }
+  }
+  w.editLog.push({ t: w.tick, tool: tool, x: cx, y: cy, r: radius, s: strength, v: vegType || 0 });
+}
+
+// FNV-1a hash over the quantized field stack + clock + RNG state.
+function worldHash(w) {
+  var h = 2166136261 >>> 0;
+  function mix(n) { h ^= n & 0xffffffff; h = Math.imul(h, 16777619); }
+  var fields = [w.elevation, w.waterDepth, w.moisture, w.temperature, w.vegetation, w.biomass, w.soil, w.snowIce, w.sediment];
+  for (var f = 0; f < fields.length; f++) {
+    var arr = fields[f];
+    for (var i = 0; i < arr.length; i++) mix(Math.round(arr[i] * 4096));
+  }
+  for (var j = 0; j < w.vegType.length; j++) mix(w.vegType[j] * 7919 + 13);
+  mix(w.tick); mix(w.rng.state);
+  return ('0000000' + (h >>> 0).toString(16)).slice(-8);
+}
+
+function f32ToB64(arr) {
+  var bytes = new Uint8Array(arr.buffer, arr.byteOffset, arr.byteLength);
+  var s = '';
+  for (var i = 0; i < bytes.length; i += 8192) s += String.fromCharCode.apply(null, bytes.subarray(i, i + 8192));
+  return btoa(s);
+}
+function b64ToF32(b64, n) {
+  var bin = atob(b64), bytes = new Uint8Array(bin.length);
+  for (var i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return new Float32Array(bytes.buffer, 0, n);
+}
+function u8ToB64(arr) {
+  var s = '';
+  for (var i = 0; i < arr.length; i += 8192) s += String.fromCharCode.apply(null, arr.subarray(i, i + 8192));
+  return btoa(s);
+}
+function b64ToU8(b64, n) {
+  var bin = atob(b64), bytes = new Uint8Array(bin.length);
+  for (var i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return bytes;
+}
+
+function serializeWorld(w) {
+  return JSON.stringify({
+    v: 1, seed: w.seed, size: w.size, mode: w.mode, tick: w.tick, rngState: w.rng.state,
+    params: w.params, fronts: w.fronts, editLog: w.editLog,
+    f: {
+      elevation: f32ToB64(w.elevation), waterDepth: f32ToB64(w.waterDepth),
+      moisture: f32ToB64(w.moisture), temperature: f32ToB64(w.temperature),
+      vegetation: f32ToB64(w.vegetation), biomass: f32ToB64(w.biomass),
+      soil: f32ToB64(w.soil), snowIce: f32ToB64(w.snowIce), sediment: f32ToB64(w.sediment),
+      vegType: u8ToB64(w.vegType)
+    }
+  });
+}
+function deserializeWorld(json) {
+  var d = JSON.parse(json), n = d.size * d.size;
+  var w = {
+    size: d.size, seed: d.seed, mode: d.mode, tick: d.tick,
+    rng: new RNG(1), params: d.params, fronts: d.fronts, editLog: d.editLog,
+    elevation: b64ToF32(d.f.elevation, n), waterDepth: b64ToF32(d.f.waterDepth, n),
+    moisture: b64ToF32(d.f.moisture, n), temperature: b64ToF32(d.f.temperature, n),
+    vegetation: b64ToF32(d.f.vegetation, n), biomass: b64ToF32(d.f.biomass, n),
+    soil: b64ToF32(d.f.soil, n), snowIce: b64ToF32(d.f.snowIce, n), sediment: b64ToF32(d.f.sediment, n),
+    vegType: b64ToU8(d.f.vegType, n), _delta: new Float32Array(n)
+  };
+  w.rng.state = d.rngState >>> 0;
+  return w;
+}
+
+function seedCode(w) {
+  var chars = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
+  var n = w.seed >>> 0, out = '';
+  for (var i = 0; i < 6; i++) { out += chars[n % 31]; n = Math.floor(n / 31) + (i * 7); }
+  return 'EMRG-' + out.slice(0, 3) + '-' + out.slice(3, 6);
+}
+/*__SIM_CORE_END__*/
+</script>
+
+<script>
+'use strict';
+// ============================================================
+// App shell: rendering (spec §7), camera, brushes, time, save.
+// Rendering reads fields only; it never writes sim state.
+// ============================================================
+var canvas = document.getElementById('world');
+var ctx = canvas.getContext('2d');
+var off = document.createElement('canvas');
+var offCtx = off.getContext('2d');
+
+var SAVE_KEY = 'emergence-world-v1';
+var world = null;
+try {
+  var saved = localStorage.getItem(SAVE_KEY);
+  if (saved) world = deserializeWorld(saved);
+} catch (e) { world = null; }
+if (!world) world = createWorld({ seed: 20261222, mode: 'continent' }); // generated continent = first-run experience (§11 default)
+
+var N = world.size;
+off.width = N; off.height = N;
+var img = offCtx.createImageData(N, N);
+
+var lens = 'living';
+var tool = 'inspect';
+var brushRadius = 7;
+var speed = 0; // sim-hours per real second multiplier: 0 pause, 1 -> 12/s, 10 -> 120/s
+var cam = { scale: 4, ox: 0, oy: 0 };
+var dirty = true;
+
+function fitCamera() {
+  var s = Math.min(canvas.width, canvas.height) / N;
+  cam.scale = s;
+  cam.ox = (canvas.width - N * s) / 2;
+  cam.oy = (canvas.height - N * s) / 2;
+}
+function resize() {
+  var dpr = Math.min(window.devicePixelRatio || 1, 2);
+  canvas.width = Math.floor(window.innerWidth * dpr);
+  canvas.height = Math.floor(window.innerHeight * dpr);
+  if (!resize.done) { fitCamera(); resize.done = true; }
+  dirty = true;
+}
+window.addEventListener('resize', resize);
+resize();
+
+function saveWorld() {
+  try { localStorage.setItem(SAVE_KEY, serializeWorld(world)); } catch (e) { /* storage full/unavailable: the world lives in memory */ }
+}
+var saveTimer = 0;
+setInterval(function () { if (dirty) saveWorld(); }, 5000);
+document.addEventListener('visibilitychange', function () { if (document.hidden) saveWorld(); });
+window.addEventListener('pagehide', saveWorld);
+
+// ---------- color helpers ----------
+function mixc(out, o, r, g, b, t) { out[o] = lerp(out[o], r, t); out[o + 1] = lerp(out[o + 1], g, t); out[o + 2] = lerp(out[o + 2], b, t); }
+
+function render() {
+  var w = world, el = w.elevation, wd = w.waterDepth, mo = w.moisture,
+      veg = w.vegetation, vt = w.vegType, snow = w.snowIce, temp = w.temperature;
+  var data = img.data;
+  var hour = hourOfDay(w);
+  var dayT = clamp(Math.sin((hour - 5.5) / 24 * Math.PI * 2) * 0.5 + 0.52, 0, 1); // 0 deep night, 1 full day
+  var sunAz = Math.PI * (0.15 + 0.7 * (hour / 24)); // east at dawn -> west at dusk
+  var lx = Math.cos(sunAz), ly = -Math.sin(sunAz) * 0.55 - 0.35;
+  var night = dayT < 0.25;
+  var frame = Math.floor(w.tick / 6);
+  for (var y = 0; y < N; y++) for (var x = 0; x < N; x++) {
+    var i = y * N + x, o = i * 4;
+    // Hillshade from the elevation field and the sun's position (§7.2).
+    var gx = el[y * N + Math.min(N - 1, x + 1)] - el[y * N + Math.max(0, x - 1)];
+    var gy = el[Math.min(N - 1, y + 1) * N + x] - el[Math.max(0, y - 1) * N + x];
+    var shade = clamp(0.78 + (-gx * lx - gy * ly) * 0.055, 0.35, 1.3);
+    var tex = 0.92 + latticeHash(x, y, 4242) * 0.16; // stable grain, never flickers
+    var r, g, b;
+    if (lens === 'elevation') {
+      var e = el[i];
+      if (e < 0) { var dt = clamp(-e / 22, 0, 1); r = lerp(52, 8, dt); g = lerp(96, 34, dt); b = lerp(128, 84, dt); }
+      else if (e < 14) { var t1 = e / 14; r = lerp(116, 96, t1); g = lerp(164, 128, t1); b = lerp(84, 70, t1); }
+      else if (e < 34) { var t2 = (e - 14) / 20; r = lerp(96, 138, t2); g = lerp(128, 106, t2); b = lerp(70, 78, t2); }
+      else { var t3 = clamp((e - 34) / 30, 0, 1); r = lerp(138, 238, t3); g = lerp(106, 236, t3); b = lerp(78, 232, t3); }
+      if (wd[i] > 0.05) { r = r * 0.55 + 16; g = g * 0.62 + 30; b = b * 0.7 + 52; }
+    } else if (lens === 'moisture') {
+      var m = mo[i];
+      r = lerp(216, 18, m); g = lerp(182, 62, m); b = lerp(122, 158, m);
+      if (wd[i] > 0.05) { r = 30; g = 92; b = 178; }
+      if (veg[i] > 0.1) { g += 26 * veg[i]; }
+    } else {
+      // Living lens: color is a readout of state, never a paint layer (§7.2).
+      e = el[i];
+      if (e < 0.4) { r = 198; g = 180; b = 134; }              // shore sand
+      else { r = 118; g = 96; b = 66; }                        // soil
+      var rock = clamp((e - 26) / 26, 0, 1);                   // high ground bares to rock
+      r = lerp(r, 132, rock); g = lerp(g, 126, rock); b = lerp(b, 118, rock);
+      var steep = clamp((Math.abs(gx) + Math.abs(gy)) * 0.14, 0, 1);
+      r = lerp(r, 124, steep * 0.6); g = lerp(g, 118, steep * 0.6); b = lerp(b, 110, steep * 0.6);
+      var wet = clamp(mo[i], 0, 1);                            // wet ground darkens
+      r *= (1 - 0.30 * wet); g *= (1 - 0.28 * wet); b *= (1 - 0.22 * wet);
+      var v = veg[i];
+      if (v > 0.02) {
+        if (vt[i] === 2) { // broadleaf canopy: deep green, textured
+          var cn = 0.82 + latticeHash(x >> 1, y >> 1, 991) * 0.36;
+          data[o] = r; data[o + 1] = g; data[o + 2] = b;
+          mixc(data, o, 30 * cn, 88 * cn, 40 * cn, clamp(v * 1.15, 0, 1));
+          r = data[o]; g = data[o + 1]; b = data[o + 2];
+        } else { // grass: gold in drought, lush in the wet
+          var gr = lerp(178, 66, wet), gg = lerp(158, 138, wet), gb = lerp(84, 52, wet);
+          r = lerp(r, gr, v * 0.9); g = lerp(g, gg, v * 0.9); b = lerp(b, gb, v * 0.9);
+        }
+      }
+      var sn = clamp(snow[i] * 1.6 + (temp[i] < -2 ? clamp((-temp[i] - 2) / 10, 0, 0.5) : 0), 0, 1);
+      if (sn > 0.02) { r = lerp(r, 240, sn); g = lerp(g, 244, sn); b = lerp(b, 250, sn); }
+      if (wd[i] > 0.02) { // water: depth sets the color, sky sets the light
+        var dep = clamp(wd[i] / 9, 0, 1);
+        var wr = lerp(96, 10, dep), wg = lerp(178, 52, dep), wb = lerp(188, 104, dep);
+        var wa2 = clamp(0.35 + wd[i] * 0.55, 0, 0.96);
+        r = lerp(r, wr, wa2); g = lerp(g, wg, wa2); b = lerp(b, wb, wa2);
+        var glint = latticeHash(i, frame, 31337);
+        if (glint > 0.965 && dayT > 0.4) { r += 52; g += 52; b += 46; } // sun glitter on moving water
+        shade = lerp(shade, 1.0, 0.55);
+      }
+    }
+    // Light: day sun, dusk warmth, moonlit night — one palette transform (§7.2).
+    var lr = shade * lerp(0.30, 1.06, dayT), lg = shade * lerp(0.38, 1.0, dayT), lb = shade * lerp(0.62, 0.94, dayT);
+    if (hour >= 16 && hour <= 19.5) { lr *= 1.10; lg *= 0.94; } // dusk gilds
+    data[o] = clamp(r * lr * tex, 0, 255);
+    data[o + 1] = clamp(g * lg * tex, 0, 255);
+    data[o + 2] = clamp(b * lb * tex, 0, 255);
+    data[o + 3] = 255;
+    if (night && lens === 'living' && vt[i] === 1 && veg[i] > 0.3 && mo[i] > 0.5 && temp[i] > 12) {
+      if (latticeHash(i, Math.floor(w.tick / 12), 777) > 0.986) { data[o] = 214; data[o + 1] = 236; data[o + 2] = 150; } // fireflies over wet meadows
+    }
+  }
+  offCtx.putImageData(img, 0, 0);
+  ctx.fillStyle = '#0e1a24';
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
+  ctx.drawImage(off, cam.ox, cam.oy, N * cam.scale, N * cam.scale);
+}
+
+// ---------- HUD ----------
+var ageLine = document.getElementById('ageLine');
+var seedLine = document.getElementById('seedLine');
+var clockRead = document.getElementById('clockRead');
+var SEASONS = ['Winter', 'Spring', 'Spring', 'Summer', 'Summer', 'Summer', 'Autumn', 'Autumn', 'Autumn', 'Winter', 'Winter', 'Winter'];
+function refreshHud() {
+  var yr = Math.floor(world.tick / 24 / 365) + 1;
+  var doy = dayOfYear(world);
+  var season = SEASONS[Math.floor(doy / 30.4) % 12];
+  ageLine.textContent = 'Year ' + yr + ' · Day ' + (doy + 1) + ' · ' + season;
+  seedLine.textContent = seedCode(world) + ' · ' + (world.mode === 'continent' ? 'generated continent' : 'blank canvas');
+  var h = hourOfDay(world);
+  var phase = h < 5 ? 'deep night' : h < 7 ? 'dawn' : h < 11 ? 'morning' : h < 14 ? 'midday' : h < 17 ? 'afternoon' : h < 19.5 ? 'dusk' : h < 21 ? 'evening' : 'night';
+  clockRead.textContent = speed === 0 ? 'paused · ' + phase : phase + ' · the world is living';
+}
+
+// ---------- input: camera + brushes ----------
+var pointers = new Map();
+var lastPinch = 0, painting = false, lastCell = null;
+
+function toCell(ev) {
+  var rect = canvas.getBoundingClientRect();
+  var dpr = canvas.width / rect.width;
+  var px = (ev.clientX - rect.left) * dpr, py = (ev.clientY - rect.top) * dpr;
+  return { cx: (px - cam.ox) / cam.scale, cy: (py - cam.oy) / cam.scale, px: px, py: py };
+}
+function stampAt(cell) {
+  var strength = tool === 'raise' || tool === 'lower' ? 0.85 : 1;
+  var vt = tool === 'seedTree' ? 2 : 1;
+  var t = tool === 'seedGrass' || tool === 'seedTree' ? 'seed' : tool;
+  applyBrush(world, t, Math.round(cell.cx), Math.round(cell.cy), brushRadius, strength, vt);
+  dirty = true;
+}
+canvas.addEventListener('pointerdown', function (ev) {
+  canvas.setPointerCapture(ev.pointerId);
+  pointers.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
+  var cell = toCell(ev);
+  if (pointers.size === 1) {
+    if (tool === 'inspect') { showInspect(cell); painting = false; }
+    else { painting = true; stampAt(cell); }
+    lastCell = cell;
+  }
+});
+canvas.addEventListener('pointermove', function (ev) {
+  if (!pointers.has(ev.pointerId)) return;
+  var prev = pointers.get(ev.pointerId);
+  pointers.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
+  var dpr = Math.min(window.devicePixelRatio || 1, 2);
+  if (pointers.size === 2) {
+    var pts = Array.from(pointers.values());
+    var dist = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
+    if (lastPinch > 0) {
+      var f = dist / lastPinch;
+      cam.scale = clamp(cam.scale * f, canvas.width / N * 0.6, 42);
+    }
+    lastPinch = dist; painting = false;
+    return;
+  }
+  if (painting) { stampAt(toCell(ev)); return; }
+  if (tool === 'inspect' && ev.buttons) { // one-finger pan
+    cam.ox += (ev.clientX - prev.x) * dpr;
+    cam.oy += (ev.clientY - prev.y) * dpr;
+  }
+});
+function endPointer(ev) {
+  pointers.delete(ev.pointerId);
+  if (pointers.size < 2) lastPinch = 0;
+  if (pointers.size === 0) { painting = false; saveWorld(); }
+}
+canvas.addEventListener('pointerup', endPointer);
+canvas.addEventListener('pointercancel', endPointer);
+canvas.addEventListener('dblclick', function () { fitCamera(); });
+canvas.addEventListener('wheel', function (ev) {
+  ev.preventDefault();
+  var f = ev.deltaY < 0 ? 1.12 : 0.89;
+  cam.scale = clamp(cam.scale * f, canvas.width / N * 0.6, 42);
+}, { passive: false });
+
+// ---------- inspect card (spec §6.4) ----------
+var inspectCard = document.getElementById('inspectCard');
+var inspectBody = document.getElementById('inspectBody');
+document.getElementById('inspectClose').addEventListener('click', function () { inspectCard.style.display = 'none'; });
+function words(v, pairs) { for (var k = 0; k < pairs.length; k++) if (v <= pairs[k][0]) return pairs[k][1]; return pairs[pairs.length - 1][1]; }
+function showInspect(cell) {
+  var x = Math.round(cell.cx), y = Math.round(cell.cy);
+  if (x < 0 || y < 0 || x >= N || y >= N) return;
+  var i = y * N + x, w = world;
+  var e = w.elevation[i], wd = w.waterDepth[i], mo = w.moisture[i], tp = w.temperature[i], v = w.vegetation[i];
+  var place = wd > 0.4 ? 'open water' : wd > 0.03 ? 'shallow water' : e < 0 ? 'seabed' : e < 3 ? 'low shore' : e < 16 ? 'lowland' : e < 32 ? 'highland' : 'mountain';
+  var wet = wd > 0.03 ? (wd > 1.5 ? 'deep water' : 'standing water') : words(mo, [[0.15, 'dry ground'], [0.4, 'damp ground'], [0.65, 'wet ground'], [9, 'soaked ground']]);
+  var grow = w.vegType[i] === 2 ? (v > 0.6 ? 'dense forest' : v > 0.25 ? 'young forest' : 'struggling saplings')
+    : w.vegType[i] === 1 ? (v > 0.6 ? 'thick grass' : v > 0.25 ? 'open grass' : 'thin, failing grass')
+    : 'bare ground';
+  inspectBody.innerHTML = '<b>' + place + '</b> · ' + wet + ' · ' + Math.round(tp) + '°C<br>' +
+    'Elevation ' + e.toFixed(1) + ' m · soil ' + Math.round(w.soil[i] * 100) + '% · ' + grow +
+    (w.snowIce[i] > 0.05 ? ' · snow lying' : '');
+  inspectCard.style.display = 'block';
+}
+
+// ---------- controls ----------
+document.querySelectorAll('.lensBtn').forEach(function (b) {
+  b.addEventListener('click', function () {
+    document.querySelectorAll('.lensBtn').forEach(function (x) { x.classList.remove('on'); });
+    b.classList.add('on'); lens = b.dataset.lens; dirty = true;
+  });
+});
+document.querySelectorAll('.tool').forEach(function (b) {
+  b.addEventListener('click', function () {
+    document.querySelectorAll('.tool').forEach(function (x) { x.classList.remove('on'); });
+    b.classList.add('on'); tool = b.dataset.tool;
+    if (tool !== 'inspect') inspectCard.style.display = 'none';
+  });
+});
+document.querySelectorAll('.tBtn').forEach(function (b) {
+  b.addEventListener('click', function () {
+    document.querySelectorAll('.tBtn').forEach(function (x) { x.classList.remove('on'); });
+    b.classList.add('on'); speed = parseInt(b.dataset.speed, 10); refreshHud();
+  });
+});
+var brushSizeEl = document.getElementById('brushSize');
+brushSizeEl.addEventListener('input', function () {
+  brushRadius = parseInt(brushSizeEl.value, 10);
+  document.getElementById('brushVal').textContent = brushRadius;
+});
+document.getElementById('newWorldBtn').addEventListener('click', function () {
+  var s = window.prompt('Seed for the new continent (blank = any):', '');
+  if (s === null) return;
+  var seed = s.trim() === '' ? (Date.now() % 2147483647) >>> 0 : emHashStr(s.trim());
+  world = createWorld({ seed: seed, mode: 'continent' });
+  N = world.size; off.width = N; off.height = N; img = offCtx.createImageData(N, N);
+  fitCamera(); saveWorld(); refreshHud(); dirty = true;
+});
+document.getElementById('blankBtn').addEventListener('click', function () {
+  if (!window.confirm('Start a blank, flat world? The current world is replaced.')) return;
+  world = createWorld({ seed: (Date.now() % 2147483647) >>> 0, mode: 'blank' });
+  N = world.size; off.width = N; off.height = N; img = offCtx.createImageData(N, N);
+  fitCamera(); saveWorld(); refreshHud(); dirty = true;
+});
+
+// ---------- main loop ----------
+var lastTime = performance.now(), tickAcc = 0;
+function loop(now) {
+  var dt = Math.min(250, now - lastTime); lastTime = now;
+  if (speed > 0) {
+    tickAcc += dt / 1000 * speed * 12; // 1x = 12 sim-hours per real second (a day ~ 2 s, spec §5.2)
+    var steps = Math.floor(tickAcc);
+    tickAcc -= steps;
+    if (steps > 0) {
+      steps = Math.min(steps, 240); // frame-sliced budget: never spiral
+      for (var s = 0; s < steps; s++) tickWorld(world);
+      dirty = true;
+      refreshHud();
+    }
+  }
+  render();
+  requestAnimationFrame(loop);
+}
+refreshHud();
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>

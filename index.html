@@ -706,7 +706,10 @@ function seedCode(w) {
 //             noise (grass grain, canopy clumping, rock
 //             striation, shore foam). Rebuilt only when the
 //             fields actually change (throttled while running).
-//   light   — hillshade from smoothed normals + sun/moon
+//   light   — hillshade + ray-marched heightfield self-shadowing
+//             + ambient occlusion (realism pass 2, Dec 22, 2026:
+//             photographic materials, sky-reflecting water,
+//             tone curve, height haze) over smoothed normals + sun/moon
 //             palette + water glint, applied over the cached
 //             albedo. Cheap; runs when the sun moves.
 // The main canvas only composites (drawImage + cloud shadows
@@ -837,7 +840,7 @@ window.addEventListener('pagehide', saveWorld);
 // ============================================================
 // Realism render pipeline
 // ============================================================
-var RS = [256, 320, 384, 448, 512]; // adaptive render-resolution ladder
+var RS = [256, 320, 384, 448, 512, 640]; // adaptive render-resolution ladder (pass 2: top extended — frame-rate headroom on George's S25 is spent on light)
 var rIdx = 2;                        // start at 384
 var R = RS[rIdx];
 var tables = null;   // bilinear index/weight tables for the current R
@@ -851,7 +854,8 @@ var albedoStale = true, lightStale = true;
 var worldVersion = 0, renderedVersion = -1;
 var renderedHour = -1, lastAlbedoAt = 0;
 var camMoved = true;
-var perf = { albedoMs: 0, lightMs: 0, ema: 0, lastAdapt: 0 };
+var perf = { albedoMs: 0, lightMs: 0, ema: 0, lastAdapt: 0, shadowCov: 0, meanShadow: 1 };
+var elevMin = 0, elevMax = 0; // refreshed by every albedo pass; gates the shadow march
 
 function sstep(a, b, v) { var t = clamp((v - a) / (b - a), 0, 1); return t * t * (3 - 2 * t); }
 
@@ -872,6 +876,7 @@ function buildTables() {
     tree: new Float32Array(R * R),
     gx: new Float32Array(R * R), gy: new Float32Array(R * R),
     water: new Float32Array(R * R), depthN: new Float32Array(R * R),
+    ao: new Float32Array(R * R), crown: new Float32Array(R * R),
     tmp: new Float32Array(N * R)
   };
   albedoRGB = new Uint8ClampedArray(R * R * 3);
@@ -900,13 +905,23 @@ function upsample(src, out) {
 // anisotropic rock striation. Pure functions of the world seed —
 // identical on every load, and they consume no sim RNG state.
 function buildDetail() {
-  detail = { grain: new Float32Array(R * R), clump: new Float32Array(R * R), striae: new Float32Array(R * R) };
+  detail = { grain: new Float32Array(R * R), clump: new Float32Array(R * R), striae: new Float32Array(R * R),
+             macro: new Float32Array(R * R), mid: new Float32Array(R * R), crownN: new Float32Array(R * R) };
   var s = world.seed;
   for (var ry = 0; ry < R; ry++) for (var rx = 0; rx < R; rx++) {
     var p = ry * R + rx, wx = rx / R * N, wy = ry / R * N;
     detail.grain[p] = fbm(wx * 2.7, wy * 2.7, s + 4242, 3) * 0.65 + valueNoise(wx * 9.1, wy * 9.1, s + 99) * 0.35;
     detail.clump[p] = fbm(wx * 0.55 + 13.7, wy * 0.55 + 3.1, s + 991, 3);
     detail.striae[p] = valueNoise(wx * 2.3, wy * 0.45, s + 733);
+    // Realism pass 2: the scales the first pass lacked. Macro is
+    // continent-scale patchiness (features tens of cells wide) —
+    // real land is never one uniform material between two contour
+    // lines. Mid is stand-scale variation. CrownN lives near the
+    // texture resolution so forest canopy can resolve into
+    // individual crowns when zoomed.
+    detail.macro[p] = fbm(wx * 0.10 + 31.7, wy * 0.10 + 7.9, s + 2027, 3);
+    detail.mid[p] = fbm(wx * 0.85 + 5.3, wy * 0.85 + 17.1, s + 7331, 3);
+    detail.crownN[p] = valueNoise(rx * 0.23 + (s % 997) * 0.37, ry * 0.23, s + 5150);
   }
 }
 
@@ -936,6 +951,26 @@ function renderAlbedo() {
     up.gx[p] = (up.elev[xr] - up.elev[xl]) * inv;
     up.gy[p] = (up.elev[yd] - up.elev[yu]) * inv;
   }
+  // Ambient occlusion + canopy crown mask (realism pass 2).
+  // AO is sun-independent, so it is cached with the albedo: a
+  // pixel whose neighbours stand higher sits in a hollow and
+  // darkens softly; dense canopy shades its own floor. The crown
+  // mask turns the smooth tree field into clustered crowns, so
+  // canopy reads as crowns, not green blobs.
+  elevMin = Infinity; elevMax = -Infinity;
+  for (var q = 0; q < R * R; q++) {
+    var ev = up.elev[q];
+    if (ev < elevMin) elevMin = ev;
+    if (ev > elevMax) elevMax = ev;
+    var qy = (q / R) | 0, qx = q - qy * R;
+    var ql = qx > 3 ? q - 3 : q, qr = qx < R - 3 ? q + 3 : q;
+    var qu = qy > 3 ? q - 3 * R : q, qd = qy < R - 3 ? q + 3 * R : q;
+    var avgN = (up.elev[ql] + up.elev[qr] + up.elev[qu] + up.elev[qd]) * 0.25;
+    var ao = clamp(1 - Math.max(0, avgN - ev) * 0.016, 0.70, 1);
+    ao *= 1 - 0.16 * clamp(up.tree[q], 0, 1);
+    up.ao[q] = ao;
+    up.crown[q] = clamp((detail.crownN[q] - 0.40) * 2.4, 0, 1) * (0.45 + 0.55 * clamp(detail.clump[q] * 1.4, 0, 1));
+  }
   fireflies.length = 0;
   var A = albedoRGB;
   for (var py = 0; py < R; py++) for (var px = 0; px < R; px++) {
@@ -952,6 +987,8 @@ function renderAlbedo() {
       else if (e < 12) { var d3 = e / 12; r = lerp(110, 100, d3); g = lerp(160, 138, d3); b = lerp(92, 72, d3); }
       else if (e < 26) { var d4 = (e - 12) / 14; r = lerp(100, 138, d4); g = lerp(138, 116, d4); b = lerp(72, 84, d4); }
       else { var d5 = clamp((e - 26) / 28, 0, 1); r = lerp(138, 236, d5); g = lerp(116, 234, d5); b = lerp(84, 230, d5); }
+      var emod2 = 0.92 + detail.macro[p] * 0.16 + detail.grain[p] * 0.05;
+      r *= emod2; g *= emod2; b *= emod2;
       if (wd > 0.03) { var dw = clamp(wd / 9, 0, 1); r = lerp(88, 10, dw); g = lerp(160, 52, dw); b = lerp(180, 110, dw); }
       up.water[p] = sstep(0.02, 0.3, wd);
       up.depthN[p] = clamp(wd / 9, 0, 1);
@@ -959,6 +996,8 @@ function renderAlbedo() {
       if (mo < 0.35) { var m1 = mo / 0.35; r = lerp(222, 168, m1); g = lerp(190, 164, m1); b = lerp(132, 96, m1); }
       else if (mo < 0.6) { var m2 = (mo - 0.35) / 0.25; r = lerp(168, 74, m2); g = lerp(164, 128, m2); b = lerp(96, 86, m2); }
       else { var m3 = clamp((mo - 0.6) / 0.4, 0, 1); r = lerp(74, 18, m3); g = lerp(128, 62, m3); b = lerp(86, 130, m3); }
+      var mmod = 0.92 + detail.macro[p] * 0.16 + detail.grain[p] * 0.05;
+      r *= mmod; g *= mmod; b *= mmod;
       var vv = Math.max(ga, ta);
       if (vv > 0.05) g += 30 * vv;
       if (wd > 0.03) { r = 36; g = 100; b = 190; }
@@ -966,64 +1005,106 @@ function renderAlbedo() {
       up.depthN[p] = clamp(wd / 9, 0, 1);
     } else {
       // Living lens: color is a readout of state, never a paint layer (§7.2).
-      // --- bare ground: soil that darkens as it wets ---
-      r = lerp(148, 94, mo * 0.85); g = lerp(118, 74, mo * 0.85); b = lerp(80, 54, mo * 0.85);
-      // --- shore sand where land meets the waterline ---
-      if (e >= -0.4) {
-        var sandF = sstep(2.4, 0.3, e);
-        r = lerp(r, 208, sandF * 0.8); g = lerp(g, 188, sandF * 0.8); b = lerp(b, 142, sandF * 0.8);
+      // --- REALISM PASS 2 materials: layered, noise-blended at
+      // several scales, with every coverage edge wandered by noise
+      // — no flat regions and no clean contour lines anywhere.
+      // Macro is continent-scale patchiness, mid is stand-scale
+      // variation, grain is fine texture. Saturation follows the
+      // moisture field, so lush and arid palettes emerge from the
+      // world itself rather than from a global filter.
+      var macro = detail.macro[p], mid = detail.mid[p], striae = detail.striae[p];
+      var slope = Math.sqrt(up.gx[p] * up.gx[p] + up.gy[p] * up.gy[p]);
+      // --- bare ground: soil darkens as it wets, patchy at macro scale ---
+      var patch = 0.80 + macro * 0.40;
+      r = lerp(172, 100, mo * 0.85) * patch; g = lerp(140, 78, mo * 0.85) * patch; b = lerp(94, 56, mo * 0.85) * patch;
+      var gtex = 0.90 + grain * 0.20 + mid * 0.08;
+      r *= gtex; g *= gtex; b *= gtex;
+      // --- sand: dry bright / wet dark bands near the waterline ---
+      if (e >= -0.6) {
+        var sandF = clamp(sstep(2.6, 0.3, e) * (0.55 + mid * 0.6), 0, 1);
+        var wetSand = sstep(0.9, 0.1, e);
+        var sgr = 0.92 + grain * 0.16;
+        r = lerp(r, lerp(216, 164, wetSand) * sgr, sandF * 0.85);
+        g = lerp(g, lerp(196, 144, wetSand) * sgr, sandF * 0.85);
+        b = lerp(b, lerp(148, 106, wetSand) * sgr, sandF * 0.85);
       } else { // exposed seabed (drained shallows): damp bed
         r *= 0.72; g *= 0.74; b *= 0.78;
       }
-      // --- rock: steep slopes and high ground, striated ---
-      var slope = Math.sqrt(up.gx[p] * up.gx[p] + up.gy[p] * up.gy[p]);
-      var rockF = clamp(sstep(0.5, 1.2, slope) * 0.9 + sstep(24, 42, e) * 0.55, 0, 1);
+      // --- scree: broken-rock aprons on moderate slopes ---
+      var screeF = sstep(0.22, 0.45, slope) * (1 - sstep(0.55, 1.05, slope)) * sstep(-0.5, 1.5, e);
+      if (screeF > 0.01) {
+        var sc = 0.84 + grain * 0.32;
+        r = lerp(r, 148 * sc, screeF * 0.55); g = lerp(g, 138 * sc, screeF * 0.55); b = lerp(b, 124 * sc, screeF * 0.55);
+      }
+      // --- rock: steep slopes and high ground, striated, altitude-tinted ---
+      var rockF = clamp((sstep(0.5, 1.2, slope) * 0.9 + sstep(24, 42, e) * 0.55) * (0.75 + mid * 0.45), 0, 1);
       if (rockF > 0.01) {
-        var st = 0.82 + detail.striae[p] * 0.36;
-        r = lerp(r, 130 * st, rockF); g = lerp(g, 124 * st, rockF); b = lerp(b, 116 * st, rockF);
+        var st = 0.76 + striae * 0.48;
+        var hi = sstep(10, 45, e);
+        r = lerp(r, lerp(116, 152, hi) * st, rockF);
+        g = lerp(g, lerp(108, 146, hi) * st, rockF);
+        b = lerp(b, lerp(100, 140, hi) * st, rockF);
       }
-      var gtex = 0.90 + grain * 0.20; // fine grain over all bare ground
-      r *= gtex; g *= gtex; b *= gtex;
-      // --- grass: gold in drought, lush in the wet, patchy by clump noise ---
+      // --- grassland: lush/arid from moisture, bare-earth breaks
+      //     where clumping fails in the dry, edge wandered by macro ---
       if (ga > 0.02) {
-        var gr = lerp(192, 66, mo), gg = lerp(170, 128, mo), gb = lerp(96, 50, mo);
-        var patch = 0.86 + clump * 0.28;
-        r = lerp(r, gr * patch, clamp(ga * 1.25, 0, 1));
-        g = lerp(g, gg * patch, clamp(ga * 1.25, 0, 1));
-        b = lerp(b, gb * patch, clamp(ga * 1.25, 0, 1));
+        var gcov = clamp(ga * (0.72 + macro * 0.56) * 1.35, 0, 1);
+        if (gcov > 0.01) {
+          var gr = lerp(198, 72, mo), gg = lerp(172, 130, mo), gb = lerp(102, 50, mo);
+          var bareF = sstep(0.58, 0.28, clump) * sstep(0.5, 0.22, mo);
+          gr = lerp(gr, r, bareF * 0.75); gg = lerp(gg, g, bareF * 0.75); gb = lerp(gb, b, bareF * 0.75);
+          var gp = 0.86 + mid * 0.26 + grain * 0.10;
+          r = lerp(r, gr * gp, gcov); g = lerp(g, gg * gp, gcov); b = lerp(b, gb * gp, gcov);
+        }
       }
-      // --- broadleaf canopy: deep green, clumped crowns ---
+      // --- forest: dark floor first, then clustered canopy whose
+      //     crown speckle resolves into individual crowns on zoom ---
       if (ta > 0.02) {
-        var cn = clump;
-        var cr = lerp(24, 56, cn), cg = lerp(62, 108, cn), cb = lerp(26, 46, cn);
-        var cov = clamp(ta * 1.2, 0, 1);
-        r = lerp(r, cr, cov); g = lerp(g, cg, cov); b = lerp(b, cb, cov);
+        var tcov = clamp(ta * (0.74 + macro * 0.52) * 1.3, 0, 1);
+        if (tcov > 0.01) {
+          var fl = 0.82 + mid * 0.36, tfloor = clamp(ta * 0.95, 0, 1);
+          r = lerp(r, 72 * fl, tfloor); g = lerp(g, 58 * fl, tfloor); b = lerp(b, 42 * fl, tfloor);
+          var cw = up.crown[p];
+          var cr = lerp(22, 68, cw), cg = lerp(52, 112, cw), cb = lerp(24, 48, cw);
+          var dryF = (1 - mo) * 0.45; // dry forest drifts olive
+          cr = lerp(cr, 92, dryF * cw); cg = lerp(cg, 98, dryF * cw); cb = lerp(cb, 44, dryF * 0.4);
+          var cp = 0.90 + grain * 0.20;
+          r = lerp(r, cr * cp, tcov); g = lerp(g, cg * cp, tcov); b = lerp(b, cb * cp, tcov);
+        }
       }
       // --- wet band at the waterline: dark, saturated shore ---
       if (e >= 0 && wd <= 0.02) {
-        var wetBand = sstep(1.1, 0.12, e) * 0.55;
+        var wetBand = sstep(1.1, 0.12, e) * (0.4 + mid * 0.3);
         r *= (1 - 0.30 * wetBand); g *= (1 - 0.28 * wetBand); b *= (1 - 0.20 * wetBand);
       }
-      // --- snow and frost ---
+      // --- snow: wind-scoured — thinner on steep faces, patchy edge ---
       var snF = clamp(sn * 1.5 + (tp < -3 ? sstep(-3, -10, tp) * 0.65 : 0), 0, 1);
-      if (snF > 0.02) { r = lerp(r, 238, snF); g = lerp(g, 242, snF); b = lerp(b, 248, snF); }
-      // --- water: depth gradient over a visible bed, foam at the edge ---
+      snF *= (0.62 + mid * 0.62) * (1 - sstep(0.7, 1.6, slope) * 0.72);
+      if (snF > 0.02) {
+        var snl = 0.84 + grain * 0.16;
+        r = lerp(r, 240 * snl, snF); g = lerp(g, 244 * snl, snF); b = lerp(b, 250 * snl, snF);
+      }
+      // --- water albedo: neutral depth-graded base over a visible
+      //     bed. The SKY itself is applied in the light pass (water
+      //     mirrors the sky by sun angle); this pass grades depth
+      //     and bed show-through so the reflection sits on truth. ---
       var ww = sstep(0.02, 0.30, wd);
       up.water[p] = ww;
       up.depthN[p] = clamp(wd / 8, 0, 1);
       if (ww > 0.003) {
         var dn = up.depthN[p];
         var wr, wg, wb;
-        if (dn < 0.3) { var w1 = dn / 0.3; wr = lerp(106, 40, w1); wg = lerp(174, 112, w1); wb = lerp(178, 142, w1); }
-        else { var w2 = clamp((dn - 0.3) / 0.7, 0, 1); wr = lerp(40, 9, w2); wg = lerp(112, 44, w2); wb = lerp(142, 84, w2); }
+        if (dn < 0.3) { var w1 = dn / 0.3; wr = lerp(118, 54, w1); wg = lerp(152, 100, w1); wb = lerp(150, 112, w1); }
+        else { var w2 = clamp((dn - 0.3) / 0.7, 0, 1); wr = lerp(54, 18, w2); wg = lerp(100, 50, w2); wb = lerp(112, 72, w2); }
         if (wd < 0.6) { // very shallow: the bed shows through
           var thru = (0.6 - wd) / 0.6 * 0.35;
           wr = lerp(wr, r, thru); wg = lerp(wg, g, thru); wb = lerp(wb, b, thru);
         }
         r = lerp(r, wr, ww); g = lerp(g, wg, ww); b = lerp(b, wb, ww);
-        // foam: broken white where shallow water meets land
+        // foam base: broken white where shallow water meets land
+        // (the light pass animates its shimmer with time).
         var foam = sstep(0.34, 0.05, wd) * sstep(0.58, 0.85, grain);
-        if (foam > 0.01) { r = lerp(r, 236, foam * 0.55); g = lerp(g, 243, foam * 0.55); b = lerp(b, 240, foam * 0.55); }
+        if (foam > 0.01) { r = lerp(r, 236, foam * 0.5); g = lerp(g, 243, foam * 0.5); b = lerp(b, 240, foam * 0.5); }
       }
       // firefly candidates over wet meadows (drawn in composite at night)
       if (fireflies.length < 160 && ga > 0.3 && mo > 0.5 && tp > 12 && wd <= 0.02 &&
@@ -1054,31 +1135,116 @@ function renderLight() {
   lr *= 1 + 0.10 * warmF; lg *= 1 - 0.04 * warmF; lb *= 1 - 0.10 * warmF;
   var nl = 1 - dayT; // night lift: a little cool ambient so moonlit land stays readable
   var liftR = 5 * nl, liftG = 8 * nl, liftB = 14 * nl;
-  var phase = w.tick * 0.35; // glint animation rides the sim clock; frozen when paused
+  var phase = w.tick * 0.35; // glint/foam animation rides the sim clock; frozen when paused
+  // --- terrain self-shadowing geometry (realism pass 2) ---
+  // One light direction, blended sun-by-day / moon-by-night, and
+  // the slope the light effectively climbs. At dawn tanEl is low
+  // and shadows stretch; at noon it is steep and they shrink.
+  var sunAlt = clamp(Math.sin((ch - 6) / 12 * Math.PI), 0, 1);
+  var Lx = lerp(0.55, lx, dayT), Ly = lerp(-0.62, ly, dayT);
+  var Ll = Math.sqrt(Lx * Lx + Ly * Ly) || 1; Lx /= Ll; Ly /= Ll;
+  var tanEl = lerp(0.85, lerp(0.22, 1.6, sunAlt), dayT);
+  var shadowStrength = lerp(0.45, 0.95, dayT);
+  var cellW = N / R; // world cells per texture pixel
+  var doShadow = (elevMax - elevMin) > 6;
+  var elev = up.elev;
+  // Sky reflection colour for open water: steel blue at noon,
+  // gold at dawn/dusk, near-black at night.
+  var skyR = lerp(lerp(14, 104, dayT), 214, warmF * 0.65);
+  var skyG = lerp(lerp(24, 148, dayT), 148, warmF * 0.65);
+  var skyB = lerp(lerp(44, 192, dayT), 96, warmF * 0.65);
+  var skyAmb = lerp(0.35, 1.0, dayT);
+  // Photographic tone LUT: identity through the mids, soft
+  // shoulder rolling off highlights instead of hard clipping.
+  if (!renderLight.lut) {
+    var lut = new Uint8ClampedArray(1024);
+    for (var li = 0; li < 1024; li++) {
+      var ex = Math.max(0, li - 180);
+      lut[li] = li - ex * ex / (ex + 120) * 0.55;
+    }
+    renderLight.lut = lut;
+  }
+  var tone = renderLight.lut;
   var data = litImg.data, A = albedoRGB;
+  var shadowSum = 0, shadowN = 0, shadowDark = 0;
   for (var p = 0; p < R * R; p++) {
     // Sun hillshade by day, moon hillshade (fixed cool direction) by night.
     var shDay = clamp(0.82 + (-up.gx[p] * lx - up.gy[p] * ly) * 0.10, 0.38, 1.28);
     var shMoon = clamp(0.86 + (-up.gx[p] * 0.55 - up.gy[p] * -0.62) * 0.07, 0.5, 1.18);
     var shade = lerp(shMoon, shDay, dayT);
     var ww = up.water[p];
+    if (doShadow && ww < 0.5) {
+      // Ray-march the heightfield toward the light: any terrain
+      // standing above the light ray darkens this pixel, softly —
+      // the excess is graded, so shadow edges feather like real
+      // penumbrae instead of stepping. Steps grow geometrically,
+      // fine near the pixel, coarse far away.
+      var e0 = elev[p], px0 = p % R, py0 = (p / R) | 0;
+      var shad = 1, dist = 1.5;
+      for (var k = 0; k < 10; k++) {
+        var sx2 = px0 + Lx * dist, sy2 = py0 + Ly * dist;
+        if (sx2 < 0 || sy2 < 0 || sx2 >= R || sy2 >= R) break;
+        var hRay = e0 + dist * cellW * tanEl;
+        if (hRay > elevMax) break; // the ray has escaped the terrain entirely
+        var excess = elev[((sy2 | 0) * R) + (sx2 | 0)] - hRay;
+        if (excess > 0) {
+          var s2 = clamp(1 - excess * 0.09, 0.30, 1);
+          if (s2 < shad) shad = s2;
+          if (shad <= 0.20) break;
+        }
+        dist *= 1.45;
+      }
+      shade *= lerp(1, shad, shadowStrength);
+      shadowSum += shad; shadowN++;
+      if (shad < 0.85) shadowDark++;
+    }
+    shade *= up.ao[p]; // ambient occlusion: hollows + canopy shade
+    // Ambient sky fill: real shadowed terrain is lit by the whole
+    // sky dome, never pitch black. Remap the direct-light factor
+    // onto [0.28, ~1.28] so the deepest shade keeps its modelling
+    // but reads as shadow, not void.
+    shade = 0.28 + shade * 0.74;
     if (ww > 0.01) shade = lerp(shade, 1.0, 0.55 * ww); // water takes the sky's light, not the slope's
     var o = p * 4, o3 = p * 3;
     var r = A[o3] * lr * shade + liftR;
     var g = A[o3 + 1] * lg * shade + liftG;
     var b = A[o3 + 2] * lb * shade + liftB;
-    if (ww > 0.25 && dayT > 0.25) {
-      // Sun glitter: high-frequency seeded sparkle on open water.
-      var px = p % R, py = (p / R) | 0;
-      var n = valueNoise(px * 0.5 + phase, py * 0.5 - phase * 0.7, 5150);
-      var spec = Math.pow(clamp((n - 0.60) / 0.40, 0, 1), 3) * dayT * ww;
-      r += spec * 120; g += spec * 114; b += spec * 96;
+    if (ww > 0.02) {
+      // Water mirrors the sky: deeper water reflects more, so the
+      // shallows keep their bed and the open water takes the hour.
+      var dn2 = up.depthN[p];
+      var refl = (0.22 + dn2 * 0.5) * ww;
+      r = lerp(r, skyR * skyAmb + liftR, refl);
+      g = lerp(g, skyG * skyAmb + liftG, refl);
+      b = lerp(b, skyB * skyAmb + liftB, refl);
+      if (dayT > 0.2) {
+        var px = p % R, py = (p / R) | 0;
+        // Moving micro-glitter, tinted by the sky it reflects.
+        var n2 = valueNoise(px * 0.85 + phase * 1.9, py * 0.85 - phase * 1.3, 5150);
+        var spec = Math.pow(clamp((n2 - 0.66) / 0.34, 0, 1), 4) * dayT * ww;
+        r += spec * (36 + skyR * 0.34); g += spec * (35 + skyG * 0.34); b += spec * (30 + skyB * 0.30);
+        // Animated shore foam: a seeded shimmer crawling at the
+        // waterline (visual only — phase rides the sim clock).
+        if (dn2 < 0.14) {
+          var fp = valueNoise(px * 0.33 + phase * 0.9, py * 0.33 - phase * 0.6, 7331);
+          var foamA = sstep(0.60, 0.86, fp) * (1 - dn2 / 0.14) * ww * dayT;
+          r += foamA * 90; g += foamA * 95; b += foamA * 92;
+        }
+      }
     }
-    data[o] = clamp(r, 0, 255);
-    data[o + 1] = clamp(g, 0, 255);
-    data[o + 2] = clamp(b, 0, 255);
+    // Height haze: high ground pales toward the sky colour, the
+    // way real ranges blue with altitude and distance.
+    var e2 = elev[p];
+    if (e2 > 16) {
+      var hz = sstep(16, 58, e2) * 0.16 * (0.35 + 0.65 * dayT);
+      r = lerp(r, lerp(30, 196, dayT), hz); g = lerp(g, lerp(38, 208, dayT), hz); b = lerp(b, lerp(56, 224, dayT), hz);
+    }
+    data[o] = tone[clamp(r, 0, 1023) | 0];
+    data[o + 1] = tone[clamp(g, 0, 1023) | 0];
+    data[o + 2] = tone[clamp(b, 0, 1023) | 0];
     data[o + 3] = 255;
   }
+  if (shadowN > 0) { perf.shadowCov = shadowDark / shadowN; perf.meanShadow = shadowSum / shadowN; }
   litCtx.putImageData(litImg, 0, 0);
   perf.lightMs = perf.lightMs ? perf.lightMs * 0.7 + (performance.now() - t0) * 0.3 : performance.now() - t0;
   lightStale = false;
@@ -1395,6 +1561,8 @@ window.__emergence = {
   renderLight: renderLight,
   composite: composite,
   texture: function () { return litImg; },
+  probe: function () { return { shadowCov: perf.shadowCov, meanShadow: perf.meanShadow }; },
+  setTick: function (t) { world.tick = t; albedoStale = true; lightStale = true; },
   detailCost: function () { var t0 = performance.now(); buildDetail(); albedoStale = true; return performance.now() - t0; }
 };
 

@@ -7,110 +7,145 @@
 <title>Emergence — Living Land</title>
 <style>
   * { box-sizing:border-box; margin:0; padding:0; }
-  html, body { height:100%; overflow:hidden; background:#0b1410; }
+  html, body { height:100%; overflow:hidden; background:#08131d; }
   body {
-    font-family: Georgia, 'Times New Roman', serif;
+    font-family: system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
     color:#e9f2e4;
     -webkit-user-select:none; user-select:none; -webkit-touch-callout:none;
     -webkit-tap-highlight-color: transparent;
     touch-action:none;
   }
-  #world { position:fixed; inset:0; width:100%; height:100%; display:block; background:#0e1a24; }
+  #world { position:fixed; inset:0; width:100%; height:100%; display:block; background:#0a1a29; }
+  .hidden { display:none !important; }
 
-  .glass {
-    background:rgba(10,22,16,.78);
-    border:1px solid rgba(148,210,160,.28);
-    border-radius:14px;
-    backdrop-filter: blur(8px);
-    -webkit-backdrop-filter: blur(8px);
-    box-shadow:0 6px 24px rgba(0,0,0,.45);
+  .pill {
+    background:rgba(9,19,14,.58);
+    border:1px solid rgba(160,215,170,.20);
+    border-radius:12px;
+    backdrop-filter: blur(10px);
+    -webkit-backdrop-filter: blur(10px);
+    box-shadow:0 4px 18px rgba(0,0,0,.35);
   }
-  #hud {
-    position:fixed; top:calc(8px + env(safe-area-inset-top)); left:10px; right:10px;
-    display:flex; justify-content:space-between; align-items:flex-start; pointer-events:none; z-index:5;
+
+  /* ---------- slim top bar: one row, translucent, no stacked panels ---------- */
+  #topBar {
+    position:fixed; top:calc(6px + env(safe-area-inset-top)); left:8px; right:8px;
+    display:flex; justify-content:space-between; align-items:flex-start; gap:8px;
+    pointer-events:none; z-index:5;
   }
-  #titleCard { padding:9px 14px 8px; pointer-events:auto; max-width:62vw; }
-  #titleCard h1 { font-size:19px; letter-spacing:.22em; font-weight:600; color:#cfe8c8; }
-  #titleCard h1 .dot { color:#7fd069; }
-  #ageLine { font-size:12.5px; color:#a9c39a; margin-top:2px; font-style:italic; }
-  #seedLine { font-size:10.5px; color:#7d9271; margin-top:1px; letter-spacing:.08em; }
-  #lensBar { display:flex; gap:4px; padding:5px; pointer-events:auto; }
+  #topBar > * { pointer-events:auto; }
+  #titleBlock { padding:6px 11px 7px; min-width:0; }
+  #appTitle { font-family:Georgia, 'Times New Roman', serif; font-size:13px; letter-spacing:.24em; font-weight:600; color:#dff0d2; white-space:nowrap; }
+  #appTitle .dot { color:#7fd069; }
+  #ageLine { font-size:11px; color:#b3cba6; margin-top:1px; white-space:nowrap; }
+  #seedLine { font-size:9.5px; color:#7d9271; letter-spacing:.06em; white-space:nowrap; }
+  #topRight { display:flex; gap:6px; align-items:flex-start; position:relative; }
+  #lensBar { display:flex; gap:2px; padding:3px; }
   .lensBtn {
-    font-family:inherit; font-size:12px; color:#b9cdb0; background:transparent; border:1px solid transparent;
-    border-radius:9px; padding:7px 10px; min-height:36px; cursor:pointer;
+    font-family:inherit; font-size:11px; color:#b9cdb0; background:transparent; border:1px solid transparent;
+    border-radius:9px; padding:6px 9px; min-height:30px; cursor:pointer; white-space:nowrap;
   }
-  .lensBtn.on { background:rgba(127,208,105,.18); border-color:rgba(127,208,105,.5); color:#eaffdf; }
-
-  #inspectCard {
-    position:fixed; left:10px; right:10px; z-index:4;
-    bottom:calc(150px + env(safe-area-inset-bottom));
-    padding:10px 14px; font-size:13.5px; line-height:1.45; color:#dcebd2;
-    display:none;
+  .lensBtn.on { background:rgba(127,208,105,.22); border-color:rgba(127,208,105,.45); color:#eaffdf; }
+  #menuBtn {
+    font-family:inherit; width:36px; height:36px; font-size:16px; line-height:1; color:#cfe3c2;
+    cursor:pointer; flex:0 0 auto;
   }
-  #inspectCard b { color:#aee29b; font-weight:600; }
-  #inspectCard .closeX { float:right; color:#8aa87e; font-size:16px; padding:0 2px; cursor:pointer; }
+  #worldMenu {
+    position:absolute; top:42px; right:0; width:176px; padding:6px;
+    display:flex; flex-direction:column; gap:4px; z-index:9;
+  }
+  #worldMenu button {
+    font-family:inherit; text-align:left; font-size:12.5px; color:#e9f2e4; cursor:pointer;
+    background:rgba(255,255,255,.04); border:1px solid transparent; border-radius:9px;
+    padding:9px 10px; min-height:40px;
+  }
 
-  #bottomBar {
+  /* ---------- one compact bottom dock: playback + tools + brush ---------- */
+  #dock {
     position:fixed; left:0; right:0; bottom:0; z-index:6;
-    padding:8px 10px 34px; padding-bottom:max(34px, calc(10px + env(safe-area-inset-bottom)));
-    background:linear-gradient(to top, rgba(6,14,10,.92) 68%, rgba(6,14,10,0));
+    padding:20px 8px 34px; padding-bottom:max(34px, calc(8px + env(safe-area-inset-bottom)));
+    background:linear-gradient(to top, rgba(5,11,8,.88) 58%, rgba(5,11,8,0));
   }
-  #timeBar { display:flex; align-items:center; gap:6px; margin-bottom:8px; }
+  #dockRow { display:flex; gap:6px; align-items:center; overflow-x:auto; scrollbar-width:none; }
+  #dockRow::-webkit-scrollbar { display:none; }
   .tBtn {
-    font-family:inherit; font-size:15px; color:#cfe3c2; background:rgba(16,34,24,.85);
-    border:1px solid rgba(148,210,160,.3); border-radius:11px; min-width:48px; min-height:44px; cursor:pointer; padding:0 10px;
+    flex:0 0 auto; font-family:inherit; font-size:15px; color:#cfe3c2; background:rgba(14,28,20,.82);
+    border:1px solid rgba(160,215,170,.22); border-radius:12px; min-width:46px; min-height:48px; cursor:pointer; padding:0 8px;
   }
   .tBtn.on { background:rgba(127,208,105,.25); border-color:#7fd069; color:#f2ffe9; }
-  #clockRead { font-size:12.5px; color:#a9c39a; font-style:italic; margin-left:4px; flex:1; }
-  .miniBtn {
-    font-family:inherit; font-size:11.5px; color:#9db892; background:rgba(16,34,24,.85);
-    border:1px solid rgba(148,210,160,.22); border-radius:10px; min-height:44px; padding:0 10px; cursor:pointer;
+  #clockRead {
+    flex:0 1 auto; min-width:58px; font-size:11px; font-style:italic; color:#a9c39a;
+    white-space:nowrap; overflow:hidden; text-overflow:ellipsis; padding:0 2px;
   }
-  #toolDock { display:flex; gap:6px; overflow-x:auto; padding-bottom:2px; scrollbar-width:none; }
-  #toolDock::-webkit-scrollbar { display:none; }
+  .dockSep { flex:0 0 1px; align-self:stretch; background:rgba(160,215,170,.18); margin:6px 2px; }
   .tool {
-    flex:0 0 auto; width:64px; min-height:58px; border-radius:13px; cursor:pointer;
-    background:rgba(16,34,24,.88); border:1px solid rgba(148,210,160,.25); color:#c4dab6;
+    flex:0 0 auto; width:52px; min-height:48px; border-radius:12px; cursor:pointer;
+    background:rgba(14,28,20,.82); border:1px solid rgba(160,215,170,.22); color:#c4dab6;
     font-family:inherit; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:2px;
   }
-  .tool .ic { font-size:19px; line-height:1; }
-  .tool .lb { font-size:10px; letter-spacing:.04em; }
+  .tool .ic { font-size:16px; line-height:1; }
+  .tool .lb { font-size:8.5px; letter-spacing:.03em; }
   .tool.on { background:rgba(127,208,105,.28); border-color:#7fd069; color:#f4ffec; }
-  #brushRow { display:flex; align-items:center; gap:10px; margin-top:8px; padding:0 2px; }
-  #brushRow label { font-size:11.5px; color:#9db892; letter-spacing:.05em; }
-  #brushSize { flex:1; accent-color:#7fd069; height:28px; }
-  #brushVal { font-size:11.5px; color:#cfe3c2; min-width:30px; text-align:right; }
+  #brushBtn { width:58px; }
+
+  /* brush size lives in a small popover above the dock, not a full-width row */
+  #brushPop {
+    position:fixed; right:10px; z-index:7; width:232px; padding:12px 14px;
+    bottom:calc(64px + 34px); bottom:calc(64px + max(34px, env(safe-area-inset-bottom)));
+  }
+  #brushPopHead { display:flex; justify-content:space-between; font-size:11.5px; color:#b3cba6; margin-bottom:6px; }
+  #brushVal { color:#eaffdf; }
+  #brushSize { width:100%; accent-color:#7fd069; height:28px; }
+
+  /* ---------- inspect bottom sheet: replaces the dock while open ---------- */
+  #inspectSheet {
+    position:fixed; left:8px; right:8px; z-index:8;
+    bottom:34px; bottom:max(34px, calc(10px + env(safe-area-inset-bottom)));
+    padding:13px 40px 13px 15px; font-size:13.5px; line-height:1.5; color:#dcebd2;
+  }
+  #inspectSheet b { color:#aee29b; font-weight:600; }
+  #inspectClose {
+    position:absolute; top:6px; right:6px; width:32px; height:32px; border-radius:9px;
+    background:transparent; border:none; color:#9db892; font-size:15px; cursor:pointer; font-family:inherit;
+  }
   @media (prefers-reduced-motion: reduce) { * { transition:none !important; } }
 </style>
 </head>
 <body>
 <canvas id="world"></canvas>
 
-<div id="hud">
-  <div id="titleCard" class="glass">
-    <h1>EMERGENCE <span class="dot">●</span></h1>
+<div id="topBar">
+  <div id="titleBlock" class="pill">
+    <div id="appTitle">EMERGENCE <span class="dot">●</span></div>
     <div id="ageLine">Year 1 · Spring</div>
     <div id="seedLine">EMRG-000000</div>
   </div>
-  <div id="lensBar" class="glass">
-    <button class="lensBtn on" data-lens="living">Living</button>
-    <button class="lensBtn" data-lens="elevation">Elevation</button>
-    <button class="lensBtn" data-lens="moisture">Moisture</button>
+  <div id="topRight">
+    <div id="lensBar" class="pill">
+      <button class="lensBtn on" data-lens="living">Living</button>
+      <button class="lensBtn" data-lens="elevation">Elevation</button>
+      <button class="lensBtn" data-lens="moisture">Moisture</button>
+    </div>
+    <button id="menuBtn" class="pill" title="World options">☰</button>
+    <div id="worldMenu" class="pill hidden">
+      <button id="newWorldBtn">New continent</button>
+      <button id="blankBtn">Blank canvas</button>
+    </div>
   </div>
 </div>
 
-<div id="inspectCard" class="glass"><span class="closeX" id="inspectClose">✕</span><span id="inspectBody"></span></div>
+<div id="brushPop" class="pill hidden">
+  <div id="brushPopHead"><span>Brush size</span><span id="brushVal">7</span></div>
+  <input type="range" id="brushSize" min="2" max="16" step="1" value="7">
+</div>
 
-<div id="bottomBar">
-  <div id="timeBar">
+<div id="dock">
+  <div id="dockRow">
     <button class="tBtn on" data-speed="0" title="Pause">⏸</button>
     <button class="tBtn" data-speed="1" title="Normal speed">▶</button>
     <button class="tBtn" data-speed="10" title="Ten times speed">⏩</button>
     <span id="clockRead">the world is still</span>
-    <button class="miniBtn" id="newWorldBtn">New continent</button>
-    <button class="miniBtn" id="blankBtn">Blank</button>
-  </div>
-  <div id="toolDock">
+    <div class="dockSep"></div>
     <button class="tool on" data-tool="inspect"><span class="ic">◎</span><span class="lb">Look</span></button>
     <button class="tool" data-tool="raise"><span class="ic">▲</span><span class="lb">Raise</span></button>
     <button class="tool" data-tool="lower"><span class="ic">▼</span><span class="lb">Lower</span></button>
@@ -119,12 +154,13 @@
     <button class="tool" data-tool="dry"><span class="ic">☀</span><span class="lb">Dry</span></button>
     <button class="tool" data-tool="seedGrass"><span class="ic">🌱</span><span class="lb">Grass</span></button>
     <button class="tool" data-tool="seedTree"><span class="ic">🌲</span><span class="lb">Forest</span></button>
+    <button class="tool" id="brushBtn"><span class="ic">🖌</span><span class="lb" id="brushBtnLabel">Brush 7</span></button>
   </div>
-  <div id="brushRow">
-    <label>BRUSH</label>
-    <input type="range" id="brushSize" min="2" max="16" step="1" value="7">
-    <span id="brushVal">7</span>
-  </div>
+</div>
+
+<div id="inspectSheet" class="pill hidden">
+  <button id="inspectClose" title="Close">✕</button>
+  <div id="inspectBody"></div>
 </div>
 
 <script>
@@ -647,13 +683,41 @@ function seedCode(w) {
 <script>
 'use strict';
 // ============================================================
-// App shell: rendering (spec §7), camera, brushes, time, save.
-// Rendering reads fields only; it never writes sim state.
+// App shell: realism rendering (spec §7), camera, brushes,
+// time, save. Rendering reads fields only; it never writes
+// sim state, and all visual noise is deterministic hash noise
+// (latticeHash / valueNoise / fbm from the sim core) — no
+// unseeded RNG anywhere, and render noise can never desync a
+// replay because it consumes no RNG state.
+//
+// UI overhaul (George's verdict, Dec 22, 2026): the world fills
+// the viewport edge to edge under a slim translucent top bar
+// and one compact bottom dock. The Inspect card is a bottom
+// sheet that REPLACES the dock while open — the two never
+// occupy the screen at the same time, so the text-over-controls
+// collision from the old layout is impossible by construction.
+//
+// Render overhaul (same verdict): the old renderer painted the
+// raw 128x128 grid, one flat pixel per cell — the "8-bit" look.
+// The new pipeline renders the world into a high-resolution
+// texture (adaptive, 256-512 px) in two layers:
+//   albedo  — fields bilinearly interpolated to continuous
+//             land, modulated by seeded multi-scale detail
+//             noise (grass grain, canopy clumping, rock
+//             striation, shore foam). Rebuilt only when the
+//             fields actually change (throttled while running).
+//   light   — hillshade from smoothed normals + sun/moon
+//             palette + water glint, applied over the cached
+//             albedo. Cheap; runs when the sun moves.
+// The main canvas only composites (drawImage + cloud shadows
+// + vignette), so pan/zoom stays smooth, and while paused with
+// a still camera the loop does no pixel work at all — the
+// paused-redraw waste from the Copilot audit is gone.
 // ============================================================
 var canvas = document.getElementById('world');
 var ctx = canvas.getContext('2d');
-var off = document.createElement('canvas');
-var offCtx = off.getContext('2d');
+var lit = document.createElement('canvas'); // the lit world texture (R x R)
+var litCtx = lit.getContext('2d');
 
 var SAVE_KEY = 'emergence-world-v1';
 var world = null;
@@ -664,27 +728,70 @@ try {
 if (!world) world = createWorld({ seed: 20261222, mode: 'continent' }); // generated continent = first-run experience (§11 default)
 
 var N = world.size;
-off.width = N; off.height = N;
-var img = offCtx.createImageData(N, N);
-
 var lens = 'living';
 var tool = 'inspect';
 var brushRadius = 7;
-var speed = 0; // sim-hours per real second multiplier: 0 pause, 1 -> 12/s, 10 -> 120/s
+var speed = 0; // 0 pause, 1 -> 12 sim-hours/s, 10 -> 120 sim-hours/s
 var cam = { scale: 4, ox: 0, oy: 0 };
-var dirty = true;
+var fitScale = 4;
+var dirty = true; // save flag: set by edits and sim steps, cleared by saveWorld
 
+// ---------- camera framing ----------
+// The default frame fits the LAND (not the whole grid square)
+// with a slight overscan, so the continent fills the screen and
+// its ocean runs to the edges; the canvas backdrop behind the
+// world is a deep-sea gradient in the same family as the
+// rendered ocean, so no boxed-in square floats in a void.
+function landBBox() {
+  var el = world.elevation, minx = N, miny = N, maxx = -1, maxy = -1;
+  for (var y = 0; y < N; y++) for (var x = 0; x < N; x++) {
+    if (el[y * N + x] > -3) {
+      if (x < minx) minx = x;
+      if (x > maxx) maxx = x;
+      if (y < miny) miny = y;
+      if (y > maxy) maxy = y;
+    }
+  }
+  if (maxx < 0) return null;
+  return { x0: minx, y0: miny, x1: maxx, y1: maxy };
+}
 function fitCamera() {
-  var s = Math.min(canvas.width, canvas.height) / N;
+  var bb = landBBox();
+  var cx = N / 2, cy = N / 2, bw = N, bh = N;
+  if (bb) {
+    bw = Math.max(8, bb.x1 - bb.x0 + 1);
+    bh = Math.max(8, bb.y1 - bb.y0 + 1);
+    cx = (bb.x0 + bb.x1 + 1) / 2;
+    cy = (bb.y0 + bb.y1 + 1) / 2;
+  }
+  var s = Math.min(canvas.width / bw, canvas.height / bh) * 1.12; // fit the land, slight overscan
   cam.scale = s;
-  cam.ox = (canvas.width - N * s) / 2;
-  cam.oy = (canvas.height - N * s) / 2;
+  fitScale = s;
+  cam.ox = canvas.width / 2 - cx * s;
+  cam.oy = canvas.height / 2 - cy * s;
+}
+
+// Screen backdrops, cached per canvas size: a deep-sea gradient
+// (the world's ocean, extended) and a soft photographic vignette.
+var bgGrad = null, vigGrad = null;
+function cacheGradients() {
+  if (!canvas.width || !canvas.height) return;
+  bgGrad = ctx.createLinearGradient(0, 0, 0, canvas.height);
+  bgGrad.addColorStop(0, '#0d2438');
+  bgGrad.addColorStop(0.5, '#0e2a42');
+  bgGrad.addColorStop(1, '#081a2c');
+  var r = Math.hypot(canvas.width, canvas.height) / 2;
+  vigGrad = ctx.createRadialGradient(canvas.width / 2, canvas.height / 2, r * 0.52, canvas.width / 2, canvas.height / 2, r * 1.02);
+  vigGrad.addColorStop(0, 'rgba(3,7,10,0)');
+  vigGrad.addColorStop(1, 'rgba(3,7,10,0.30)');
 }
 function resize() {
+  cacheGradients();
   var dpr = Math.min(window.devicePixelRatio || 1, 2);
   var pw = canvas.width, ph = canvas.height;
   canvas.width = Math.floor(window.innerWidth * dpr);
   canvas.height = Math.floor(window.innerHeight * dpr);
+  cacheGradients();
   if (!resize.done) { fitCamera(); resize.done = true; dirty = true; return; }
   // Refit policy (Copilot audit fix, Dec 22, 2026): the old code
   // fitted the camera exactly once, so rotating the phone left the
@@ -710,10 +817,11 @@ function resize() {
     cam.oy = clamp(cam.oy, 0.2 * canvas.height - ws, 0.8 * canvas.height);
   }
   dirty = true;
+  camMoved = true;
 }
 window.addEventListener('resize', resize);
-resize();
 
+// ---------- save ----------
 function saveWorld() {
   // Copilot audit fix (Dec 22, 2026): clear dirty ONLY after a
   // successful write. Previously dirty was never cleared, so the
@@ -722,96 +830,315 @@ function saveWorld() {
   try { localStorage.setItem(SAVE_KEY, serializeWorld(world)); dirty = false; }
   catch (e) { /* storage full/unavailable: the world lives in memory; dirty stays set */ }
 }
-var saveTimer = 0;
 setInterval(function () { if (dirty) saveWorld(); }, 5000);
 document.addEventListener('visibilitychange', function () { if (document.hidden) saveWorld(); });
 window.addEventListener('pagehide', saveWorld);
 
-// ---------- color helpers ----------
-function mixc(out, o, r, g, b, t) { out[o] = lerp(out[o], r, t); out[o + 1] = lerp(out[o + 1], g, t); out[o + 2] = lerp(out[o + 2], b, t); }
+// ============================================================
+// Realism render pipeline
+// ============================================================
+var RS = [256, 320, 384, 448, 512]; // adaptive render-resolution ladder
+var rIdx = 2;                        // start at 384
+var R = RS[rIdx];
+var tables = null;   // bilinear index/weight tables for the current R
+var up = null;       // upsampled fields + derived arrays at R x R
+var detail = null;   // seeded detail-noise maps at R x R (per world seed)
+var albedoRGB = null;
+var litImg = null;
+var grassSrc = new Float32Array(N * N), treeSrc = new Float32Array(N * N);
+var fireflies = [];  // world-space positions collected during the albedo pass
+var albedoStale = true, lightStale = true;
+var worldVersion = 0, renderedVersion = -1;
+var renderedHour = -1, lastAlbedoAt = 0;
+var camMoved = true;
+var perf = { albedoMs: 0, lightMs: 0, ema: 0, lastAdapt: 0 };
 
-function render() {
-  var w = world, el = w.elevation, wd = w.waterDepth, mo = w.moisture,
-      veg = w.vegetation, vt = w.vegType, snow = w.snowIce, temp = w.temperature;
-  var data = img.data;
-  var hour = hourOfDay(w);
-  var dayT = clamp(Math.sin((hour - 5.5) / 24 * Math.PI * 2) * 0.5 + 0.52, 0, 1); // 0 deep night, 1 full day
-  var sunAz = Math.PI * (0.15 + 0.7 * (hour / 24)); // east at dawn -> west at dusk
-  var lx = Math.cos(sunAz), ly = -Math.sin(sunAz) * 0.55 - 0.35;
-  var night = dayT < 0.25;
-  var frame = Math.floor(w.tick / 6);
-  for (var y = 0; y < N; y++) for (var x = 0; x < N; x++) {
-    var i = y * N + x, o = i * 4;
-    // Hillshade from the elevation field and the sun's position (§7.2).
-    var gx = el[y * N + Math.min(N - 1, x + 1)] - el[y * N + Math.max(0, x - 1)];
-    var gy = el[Math.min(N - 1, y + 1) * N + x] - el[Math.max(0, y - 1) * N + x];
-    var shade = clamp(0.78 + (-gx * lx - gy * ly) * 0.055, 0.35, 1.3);
-    var tex = 0.92 + latticeHash(x, y, 4242) * 0.16; // stable grain, never flickers
-    var r, g, b;
-    if (lens === 'elevation') {
-      var e = el[i];
-      if (e < 0) { var dt = clamp(-e / 22, 0, 1); r = lerp(52, 8, dt); g = lerp(96, 34, dt); b = lerp(128, 84, dt); }
-      else if (e < 14) { var t1 = e / 14; r = lerp(116, 96, t1); g = lerp(164, 128, t1); b = lerp(84, 70, t1); }
-      else if (e < 34) { var t2 = (e - 14) / 20; r = lerp(96, 138, t2); g = lerp(128, 106, t2); b = lerp(70, 78, t2); }
-      else { var t3 = clamp((e - 34) / 30, 0, 1); r = lerp(138, 238, t3); g = lerp(106, 236, t3); b = lerp(78, 232, t3); }
-      if (wd[i] > 0.05) { r = r * 0.55 + 16; g = g * 0.62 + 30; b = b * 0.7 + 52; }
-    } else if (lens === 'moisture') {
-      var m = mo[i];
-      r = lerp(216, 18, m); g = lerp(182, 62, m); b = lerp(122, 158, m);
-      if (wd[i] > 0.05) { r = 30; g = 92; b = 178; }
-      if (veg[i] > 0.1) { g += 26 * veg[i]; }
-    } else {
-      // Living lens: color is a readout of state, never a paint layer (§7.2).
-      e = el[i];
-      if (e < 0.4) { r = 198; g = 180; b = 134; }              // shore sand
-      else { r = 118; g = 96; b = 66; }                        // soil
-      var rock = clamp((e - 26) / 26, 0, 1);                   // high ground bares to rock
-      r = lerp(r, 132, rock); g = lerp(g, 126, rock); b = lerp(b, 118, rock);
-      var steep = clamp((Math.abs(gx) + Math.abs(gy)) * 0.14, 0, 1);
-      r = lerp(r, 124, steep * 0.6); g = lerp(g, 118, steep * 0.6); b = lerp(b, 110, steep * 0.6);
-      var wet = clamp(mo[i], 0, 1);                            // wet ground darkens
-      r *= (1 - 0.30 * wet); g *= (1 - 0.28 * wet); b *= (1 - 0.22 * wet);
-      var v = veg[i];
-      if (v > 0.02) {
-        if (vt[i] === 2) { // broadleaf canopy: deep green, textured
-          var cn = 0.82 + latticeHash(x >> 1, y >> 1, 991) * 0.36;
-          data[o] = r; data[o + 1] = g; data[o + 2] = b;
-          mixc(data, o, 30 * cn, 88 * cn, 40 * cn, clamp(v * 1.15, 0, 1));
-          r = data[o]; g = data[o + 1]; b = data[o + 2];
-        } else { // grass: gold in drought, lush in the wet
-          var gr = lerp(178, 66, wet), gg = lerp(158, 138, wet), gb = lerp(84, 52, wet);
-          r = lerp(r, gr, v * 0.9); g = lerp(g, gg, v * 0.9); b = lerp(b, gb, v * 0.9);
-        }
-      }
-      var sn = clamp(snow[i] * 1.6 + (temp[i] < -2 ? clamp((-temp[i] - 2) / 10, 0, 0.5) : 0), 0, 1);
-      if (sn > 0.02) { r = lerp(r, 240, sn); g = lerp(g, 244, sn); b = lerp(b, 250, sn); }
-      if (wd[i] > 0.02) { // water: depth sets the color, sky sets the light
-        var dep = clamp(wd[i] / 9, 0, 1);
-        var wr = lerp(96, 10, dep), wg = lerp(178, 52, dep), wb = lerp(188, 104, dep);
-        var wa2 = clamp(0.35 + wd[i] * 0.55, 0, 0.96);
-        r = lerp(r, wr, wa2); g = lerp(g, wg, wa2); b = lerp(b, wb, wa2);
-        var glint = latticeHash(i, frame, 31337);
-        if (glint > 0.965 && dayT > 0.4) { r += 52; g += 52; b += 46; } // sun glitter on moving water
-        shade = lerp(shade, 1.0, 0.55);
-      }
-    }
-    // Light: day sun, dusk warmth, moonlit night — one palette transform (§7.2).
-    var lr = shade * lerp(0.30, 1.06, dayT), lg = shade * lerp(0.38, 1.0, dayT), lb = shade * lerp(0.62, 0.94, dayT);
-    if (hour >= 16 && hour <= 19.5) { lr *= 1.10; lg *= 0.94; } // dusk gilds
-    data[o] = clamp(r * lr * tex, 0, 255);
-    data[o + 1] = clamp(g * lg * tex, 0, 255);
-    data[o + 2] = clamp(b * lb * tex, 0, 255);
-    data[o + 3] = 255;
-    if (night && lens === 'living' && vt[i] === 1 && veg[i] > 0.3 && mo[i] > 0.5 && temp[i] > 12) {
-      if (latticeHash(i, Math.floor(w.tick / 12), 777) > 0.986) { data[o] = 214; data[o + 1] = 236; data[o + 2] = 150; } // fireflies over wet meadows
+function sstep(a, b, v) { var t = clamp((v - a) / (b - a), 0, 1); return t * t * (3 - 2 * t); }
+
+function buildTables() {
+  var rx0 = new Int32Array(R), rfx = new Float32Array(R);
+  for (var k = 0; k < R; k++) {
+    var w = (k + 0.5) * N / R - 0.5;
+    var i0 = Math.floor(w), f = w - i0;
+    if (i0 < 0) { i0 = 0; f = 0; }
+    if (i0 > N - 2) { i0 = N - 2; f = 1; }
+    rx0[k] = i0; rfx[k] = f;
+  }
+  tables = { i0: rx0, fr: rfx }; // grid is square: same table serves x and y
+  up = {
+    elev: new Float32Array(R * R), wdep: new Float32Array(R * R),
+    mois: new Float32Array(R * R), snow: new Float32Array(R * R),
+    temp: new Float32Array(R * R), grass: new Float32Array(R * R),
+    tree: new Float32Array(R * R),
+    gx: new Float32Array(R * R), gy: new Float32Array(R * R),
+    water: new Float32Array(R * R), depthN: new Float32Array(R * R),
+    tmp: new Float32Array(N * R)
+  };
+  albedoRGB = new Uint8ClampedArray(R * R * 3);
+  lit.width = R; lit.height = R;
+  litImg = litCtx.createImageData(R, R);
+}
+// Separable bilinear upsample of one N x N field into an R x R array.
+function upsample(src, out) {
+  var tmp = up.tmp, i0 = tables.i0, fr = tables.fr;
+  var x, y, rx, ry;
+  for (y = 0; y < N; y++) {
+    var row = y * N, trow = y * R;
+    for (rx = 0; rx < R; rx++) {
+      var a = i0[rx];
+      tmp[trow + rx] = src[row + a] + (src[row + a + 1] - src[row + a]) * fr[rx];
     }
   }
-  offCtx.putImageData(img, 0, 0);
-  ctx.fillStyle = '#0e1a24';
+  for (ry = 0; ry < R; ry++) {
+    var b = i0[ry], fy = fr[ry], orow = ry * R, t0 = b * R, t1 = (b + 1) * R;
+    for (rx = 0; rx < R; rx++) {
+      out[orow + rx] = tmp[t0 + rx] + (tmp[t1 + rx] - tmp[t0 + rx]) * fy;
+    }
+  }
+}
+// Seeded detail maps: fine grain, medium canopy/grass clumping,
+// anisotropic rock striation. Pure functions of the world seed —
+// identical on every load, and they consume no sim RNG state.
+function buildDetail() {
+  detail = { grain: new Float32Array(R * R), clump: new Float32Array(R * R), striae: new Float32Array(R * R) };
+  var s = world.seed;
+  for (var ry = 0; ry < R; ry++) for (var rx = 0; rx < R; rx++) {
+    var p = ry * R + rx, wx = rx / R * N, wy = ry / R * N;
+    detail.grain[p] = fbm(wx * 2.7, wy * 2.7, s + 4242, 3) * 0.65 + valueNoise(wx * 9.1, wy * 9.1, s + 99) * 0.35;
+    detail.clump[p] = fbm(wx * 0.55 + 13.7, wy * 0.55 + 3.1, s + 991, 3);
+    detail.striae[p] = valueNoise(wx * 2.3, wy * 0.45, s + 733);
+  }
+}
+
+// ---------- albedo pass: continuous land, color from state ----------
+function renderAlbedo() {
+  var t0 = performance.now();
+  var w = world, i, p;
+  for (i = 0; i < N * N; i++) {
+    grassSrc[i] = w.vegType[i] === 1 ? w.vegetation[i] : 0;
+    treeSrc[i] = w.vegType[i] === 2 ? w.vegetation[i] : 0;
+  }
+  upsample(w.elevation, up.elev);
+  upsample(w.waterDepth, up.wdep);
+  upsample(w.moisture, up.mois);
+  upsample(w.snowIce, up.snow);
+  upsample(w.temperature, up.temp);
+  upsample(grassSrc, up.grass);
+  upsample(treeSrc, up.tree);
+  // Smoothed normals: gradient of the interpolated elevation,
+  // in elevation-units per cell — this is what kills the
+  // staircase shading of the raw grid.
+  var cell = N / R, inv = 1 / (2 * cell);
+  for (var ry = 0; ry < R; ry++) for (var rx = 0; rx < R; rx++) {
+    p = ry * R + rx;
+    var xl = rx > 0 ? p - 1 : p, xr = rx < R - 1 ? p + 1 : p;
+    var yu = ry > 0 ? p - R : p, yd = ry < R - 1 ? p + R : p;
+    up.gx[p] = (up.elev[xr] - up.elev[xl]) * inv;
+    up.gy[p] = (up.elev[yd] - up.elev[yu]) * inv;
+  }
+  fireflies.length = 0;
+  var A = albedoRGB;
+  for (var py = 0; py < R; py++) for (var px = 0; px < R; px++) {
+    p = py * R + px;
+    var e = up.elev[p], wd = up.wdep[p], mo = up.mois[p], sn = up.snow[p], tp = up.temp[p];
+    var ga = up.grass[p], ta = up.tree[p];
+    var grain = detail.grain[p], clump = detail.clump[p];
+    var r, g, b;
+    if (lens === 'elevation') {
+      // Hypsometric tint over the continuous field (smooth stops,
+      // no banding — the field itself is interpolated now).
+      if (e < -6) { var d1 = clamp((e + 24) / 18, 0, 1); r = lerp(6, 24, d1); g = lerp(32, 84, d1); b = lerp(66, 128, d1); }
+      else if (e < 0) { var d2 = (e + 6) / 6; r = lerp(24, 66, d2); g = lerp(84, 138, d2); b = lerp(128, 158, d2); }
+      else if (e < 12) { var d3 = e / 12; r = lerp(110, 100, d3); g = lerp(160, 138, d3); b = lerp(92, 72, d3); }
+      else if (e < 26) { var d4 = (e - 12) / 14; r = lerp(100, 138, d4); g = lerp(138, 116, d4); b = lerp(72, 84, d4); }
+      else { var d5 = clamp((e - 26) / 28, 0, 1); r = lerp(138, 236, d5); g = lerp(116, 234, d5); b = lerp(84, 230, d5); }
+      if (wd > 0.03) { var dw = clamp(wd / 9, 0, 1); r = lerp(88, 10, dw); g = lerp(160, 52, dw); b = lerp(180, 110, dw); }
+      up.water[p] = sstep(0.02, 0.3, wd);
+      up.depthN[p] = clamp(wd / 9, 0, 1);
+    } else if (lens === 'moisture') {
+      if (mo < 0.35) { var m1 = mo / 0.35; r = lerp(222, 168, m1); g = lerp(190, 164, m1); b = lerp(132, 96, m1); }
+      else if (mo < 0.6) { var m2 = (mo - 0.35) / 0.25; r = lerp(168, 74, m2); g = lerp(164, 128, m2); b = lerp(96, 86, m2); }
+      else { var m3 = clamp((mo - 0.6) / 0.4, 0, 1); r = lerp(74, 18, m3); g = lerp(128, 62, m3); b = lerp(86, 130, m3); }
+      var vv = Math.max(ga, ta);
+      if (vv > 0.05) g += 30 * vv;
+      if (wd > 0.03) { r = 36; g = 100; b = 190; }
+      up.water[p] = sstep(0.02, 0.3, wd);
+      up.depthN[p] = clamp(wd / 9, 0, 1);
+    } else {
+      // Living lens: color is a readout of state, never a paint layer (§7.2).
+      // --- bare ground: soil that darkens as it wets ---
+      r = lerp(148, 94, mo * 0.85); g = lerp(118, 74, mo * 0.85); b = lerp(80, 54, mo * 0.85);
+      // --- shore sand where land meets the waterline ---
+      if (e >= -0.4) {
+        var sandF = sstep(2.4, 0.3, e);
+        r = lerp(r, 208, sandF * 0.8); g = lerp(g, 188, sandF * 0.8); b = lerp(b, 142, sandF * 0.8);
+      } else { // exposed seabed (drained shallows): damp bed
+        r *= 0.72; g *= 0.74; b *= 0.78;
+      }
+      // --- rock: steep slopes and high ground, striated ---
+      var slope = Math.sqrt(up.gx[p] * up.gx[p] + up.gy[p] * up.gy[p]);
+      var rockF = clamp(sstep(0.5, 1.2, slope) * 0.9 + sstep(24, 42, e) * 0.55, 0, 1);
+      if (rockF > 0.01) {
+        var st = 0.82 + detail.striae[p] * 0.36;
+        r = lerp(r, 130 * st, rockF); g = lerp(g, 124 * st, rockF); b = lerp(b, 116 * st, rockF);
+      }
+      var gtex = 0.90 + grain * 0.20; // fine grain over all bare ground
+      r *= gtex; g *= gtex; b *= gtex;
+      // --- grass: gold in drought, lush in the wet, patchy by clump noise ---
+      if (ga > 0.02) {
+        var gr = lerp(192, 66, mo), gg = lerp(170, 128, mo), gb = lerp(96, 50, mo);
+        var patch = 0.86 + clump * 0.28;
+        r = lerp(r, gr * patch, clamp(ga * 1.25, 0, 1));
+        g = lerp(g, gg * patch, clamp(ga * 1.25, 0, 1));
+        b = lerp(b, gb * patch, clamp(ga * 1.25, 0, 1));
+      }
+      // --- broadleaf canopy: deep green, clumped crowns ---
+      if (ta > 0.02) {
+        var cn = clump;
+        var cr = lerp(24, 56, cn), cg = lerp(62, 108, cn), cb = lerp(26, 46, cn);
+        var cov = clamp(ta * 1.2, 0, 1);
+        r = lerp(r, cr, cov); g = lerp(g, cg, cov); b = lerp(b, cb, cov);
+      }
+      // --- wet band at the waterline: dark, saturated shore ---
+      if (e >= 0 && wd <= 0.02) {
+        var wetBand = sstep(1.1, 0.12, e) * 0.55;
+        r *= (1 - 0.30 * wetBand); g *= (1 - 0.28 * wetBand); b *= (1 - 0.20 * wetBand);
+      }
+      // --- snow and frost ---
+      var snF = clamp(sn * 1.5 + (tp < -3 ? sstep(-3, -10, tp) * 0.65 : 0), 0, 1);
+      if (snF > 0.02) { r = lerp(r, 238, snF); g = lerp(g, 242, snF); b = lerp(b, 248, snF); }
+      // --- water: depth gradient over a visible bed, foam at the edge ---
+      var ww = sstep(0.02, 0.30, wd);
+      up.water[p] = ww;
+      up.depthN[p] = clamp(wd / 8, 0, 1);
+      if (ww > 0.003) {
+        var dn = up.depthN[p];
+        var wr, wg, wb;
+        if (dn < 0.3) { var w1 = dn / 0.3; wr = lerp(106, 40, w1); wg = lerp(174, 112, w1); wb = lerp(178, 142, w1); }
+        else { var w2 = clamp((dn - 0.3) / 0.7, 0, 1); wr = lerp(40, 9, w2); wg = lerp(112, 44, w2); wb = lerp(142, 84, w2); }
+        if (wd < 0.6) { // very shallow: the bed shows through
+          var thru = (0.6 - wd) / 0.6 * 0.35;
+          wr = lerp(wr, r, thru); wg = lerp(wg, g, thru); wb = lerp(wb, b, thru);
+        }
+        r = lerp(r, wr, ww); g = lerp(g, wg, ww); b = lerp(b, wb, ww);
+        // foam: broken white where shallow water meets land
+        var foam = sstep(0.34, 0.05, wd) * sstep(0.58, 0.85, grain);
+        if (foam > 0.01) { r = lerp(r, 236, foam * 0.55); g = lerp(g, 243, foam * 0.55); b = lerp(b, 240, foam * 0.55); }
+      }
+      // firefly candidates over wet meadows (drawn in composite at night)
+      if (fireflies.length < 160 && ga > 0.3 && mo > 0.5 && tp > 12 && wd <= 0.02 &&
+          latticeHash(px, py, 777) > 0.9962) {
+        fireflies.push({ x: (px + 0.5) / R * N, y: (py + 0.5) / R * N, k: fireflies.length });
+      }
+    }
+    A[p * 3] = r; A[p * 3 + 1] = g; A[p * 3 + 2] = b;
+  }
+  perf.albedoMs = perf.albedoMs ? perf.albedoMs * 0.7 + (performance.now() - t0) * 0.3 : performance.now() - t0;
+  albedoStale = false;
+  lightStale = true;
+}
+
+// ---------- light pass: sun/moon palette over the cached albedo ----------
+function continuousHour() {
+  return hourOfDay(world) + (speed > 0 ? clamp(tickAcc, 0, 0.999) : 0);
+}
+function renderLight() {
+  var t0 = performance.now();
+  var w = world;
+  var ch = continuousHour();
+  var dayT = clamp(Math.sin((ch - 5.5) / 24 * Math.PI * 2) * 0.5 + 0.52, 0, 1); // 0 deep night, 1 full day
+  var sunAz = Math.PI * (0.15 + 0.7 * (ch / 24));
+  var lx = Math.cos(sunAz), ly = -Math.sin(sunAz) * 0.55 - 0.35;
+  var warmF = clamp(1 - Math.abs(ch - 7.2) / 2.4, 0, 1) * 0.55 + clamp(1 - Math.abs(ch - 17.8) / 2.4, 0, 1); // dawn + dusk warmth
+  var lr = lerp(0.30, 1.07, dayT), lg = lerp(0.37, 1.00, dayT), lb = lerp(0.60, 0.93, dayT);
+  lr *= 1 + 0.10 * warmF; lg *= 1 - 0.04 * warmF; lb *= 1 - 0.10 * warmF;
+  var nl = 1 - dayT; // night lift: a little cool ambient so moonlit land stays readable
+  var liftR = 5 * nl, liftG = 8 * nl, liftB = 14 * nl;
+  var phase = w.tick * 0.35; // glint animation rides the sim clock; frozen when paused
+  var data = litImg.data, A = albedoRGB;
+  for (var p = 0; p < R * R; p++) {
+    // Sun hillshade by day, moon hillshade (fixed cool direction) by night.
+    var shDay = clamp(0.82 + (-up.gx[p] * lx - up.gy[p] * ly) * 0.10, 0.38, 1.28);
+    var shMoon = clamp(0.86 + (-up.gx[p] * 0.55 - up.gy[p] * -0.62) * 0.07, 0.5, 1.18);
+    var shade = lerp(shMoon, shDay, dayT);
+    var ww = up.water[p];
+    if (ww > 0.01) shade = lerp(shade, 1.0, 0.55 * ww); // water takes the sky's light, not the slope's
+    var o = p * 4, o3 = p * 3;
+    var r = A[o3] * lr * shade + liftR;
+    var g = A[o3 + 1] * lg * shade + liftG;
+    var b = A[o3 + 2] * lb * shade + liftB;
+    if (ww > 0.25 && dayT > 0.25) {
+      // Sun glitter: high-frequency seeded sparkle on open water.
+      var px = p % R, py = (p / R) | 0;
+      var n = valueNoise(px * 0.5 + phase, py * 0.5 - phase * 0.7, 5150);
+      var spec = Math.pow(clamp((n - 0.60) / 0.40, 0, 1), 3) * dayT * ww;
+      r += spec * 120; g += spec * 114; b += spec * 96;
+    }
+    data[o] = clamp(r, 0, 255);
+    data[o + 1] = clamp(g, 0, 255);
+    data[o + 2] = clamp(b, 0, 255);
+    data[o + 3] = 255;
+  }
+  litCtx.putImageData(litImg, 0, 0);
+  perf.lightMs = perf.lightMs ? perf.lightMs * 0.7 + (performance.now() - t0) * 0.3 : performance.now() - t0;
+  lightStale = false;
+}
+
+// ---------- composite: texture + weather shadows + vignette ----------
+function composite() {
+  ctx.fillStyle = bgGrad || '#0a1a29';
   ctx.fillRect(0, 0, canvas.width, canvas.height);
   ctx.imageSmoothingEnabled = true;
   ctx.imageSmoothingQuality = 'high';
-  ctx.drawImage(off, cam.ox, cam.oy, N * cam.scale, N * cam.scale);
+  ctx.drawImage(lit, cam.ox, cam.oy, N * cam.scale, N * cam.scale);
+  if (lens === 'living') {
+    // Weather made visible: each front drags a soft cloud shadow
+    // (and a darker rain core) across the land it is raining on.
+    for (var fi = 0; fi < world.fronts.length; fi++) {
+      var f = world.fronts[fi];
+      var sx = cam.ox + f.x * cam.scale, sy = cam.oy + f.y * cam.scale, sr = f.r * cam.scale;
+      if (sx + sr < 0 || sy + sr < 0 || sx - sr > canvas.width || sy - sr > canvas.height) continue;
+      var grad = ctx.createRadialGradient(sx, sy, sr * 0.1, sx, sy, sr);
+      grad.addColorStop(0, 'rgba(10,17,28,0.30)');
+      grad.addColorStop(0.65, 'rgba(10,17,28,0.16)');
+      grad.addColorStop(1, 'rgba(10,17,28,0)');
+      ctx.fillStyle = grad;
+      ctx.beginPath(); ctx.arc(sx, sy, sr, 0, Math.PI * 2); ctx.fill();
+    }
+    // Fireflies over wet meadows on warm nights.
+    var ch = continuousHour();
+    var dayT = clamp(Math.sin((ch - 5.5) / 24 * Math.PI * 2) * 0.5 + 0.52, 0, 1);
+    if (dayT < 0.25) {
+      var tw = Math.floor(world.tick / 12);
+      for (var k = 0; k < fireflies.length; k++) {
+        var ff = fireflies[k];
+        if (latticeHash(ff.k, tw, 777) < 0.35) continue;
+        var fx = cam.ox + ff.x * cam.scale, fy = cam.oy + ff.y * cam.scale;
+        if (fx < -4 || fy < -4 || fx > canvas.width + 4 || fy > canvas.height + 4) continue;
+        ctx.fillStyle = 'rgba(214,236,150,0.85)';
+        ctx.beginPath(); ctx.arc(fx, fy, 1.6, 0, Math.PI * 2); ctx.fill();
+      }
+    }
+  }
+  if (vigGrad) { ctx.fillStyle = vigGrad; ctx.fillRect(0, 0, canvas.width, canvas.height); }
+}
+
+// Adaptive resolution: if full renders run hot, step the texture
+// down the ladder rather than dropping the realism; if there is
+// headroom, step back up. Cooldown prevents oscillation.
+function adaptResolution(now) {
+  var total = perf.albedoMs + perf.lightMs;
+  perf.ema = perf.ema ? perf.ema * 0.8 + total * 0.2 : total;
+  if (now - perf.lastAdapt < 2500) return;
+  if (perf.ema > 10 && rIdx > 0) { rIdx--; }
+  else if (perf.ema < 2.8 && rIdx < RS.length - 1) { rIdx++; }
+  else return;
+  R = RS[rIdx];
+  perf.lastAdapt = now;
+  perf.ema = 0;
+  buildTables();
+  buildDetail();
+  albedoStale = true;
 }
 
 // ---------- HUD ----------
@@ -846,11 +1173,12 @@ function toCell(ev) {
 // from the effective (clamped) factor, so hitting a zoom limit
 // never makes the view slide. Used by pinch and mouse wheel alike.
 function zoomAt(px, py, f) {
-  var ns = clamp(cam.scale * f, canvas.width / N * 0.6, 42);
+  var ns = clamp(cam.scale * f, fitScale * 0.55, 60);
   var k = ns / cam.scale;
   cam.ox = px - (px - cam.ox) * k;
   cam.oy = py - (py - cam.oy) * k;
   cam.scale = ns;
+  camMoved = true;
 }
 function clientToCanvasPx(clientX, clientY) {
   var rect = canvas.getBoundingClientRect();
@@ -863,8 +1191,13 @@ function stampAt(cell) {
   var t = tool === 'seedGrass' || tool === 'seedTree' ? 'seed' : tool;
   applyBrush(world, t, Math.round(cell.cx), Math.round(cell.cy), brushRadius, strength, vt);
   dirty = true;
+  worldVersion++;
 }
+var worldMenu = document.getElementById('worldMenu');
+var brushPop = document.getElementById('brushPop');
+function closePopovers() { worldMenu.classList.add('hidden'); brushPop.classList.add('hidden'); }
 canvas.addEventListener('pointerdown', function (ev) {
+  closePopovers();
   canvas.setPointerCapture(ev.pointerId);
   pointers.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
   var cell = toCell(ev);
@@ -898,6 +1231,7 @@ canvas.addEventListener('pointermove', function (ev) {
   if (tool === 'inspect' && ev.buttons) { // one-finger pan
     cam.ox += (ev.clientX - prev.x) * dpr;
     cam.oy += (ev.clientY - prev.y) * dpr;
+    camMoved = true;
   }
 });
 function endPointer(ev) {
@@ -907,17 +1241,22 @@ function endPointer(ev) {
 }
 canvas.addEventListener('pointerup', endPointer);
 canvas.addEventListener('pointercancel', endPointer);
-canvas.addEventListener('dblclick', function () { fitCamera(); });
+canvas.addEventListener('dblclick', function () { fitCamera(); camMoved = true; });
 canvas.addEventListener('wheel', function (ev) {
   ev.preventDefault();
   var p = clientToCanvasPx(ev.clientX, ev.clientY);
   zoomAt(p.px, p.py, ev.deltaY < 0 ? 1.12 : 0.89); // anchored at the cursor, same as pinch
 }, { passive: false });
 
-// ---------- inspect card (spec §6.4) ----------
-var inspectCard = document.getElementById('inspectCard');
+// ---------- inspect bottom sheet (spec §6.4) ----------
+// The sheet and the dock are never visible at the same time:
+// opening the sheet hides the dock, closing it brings the dock
+// back. Overlap is not merely avoided — it is impossible.
+var dock = document.getElementById('dock');
+var inspectSheet = document.getElementById('inspectSheet');
 var inspectBody = document.getElementById('inspectBody');
-document.getElementById('inspectClose').addEventListener('click', function () { inspectCard.style.display = 'none'; });
+function closeInspect() { inspectSheet.classList.add('hidden'); dock.classList.remove('hidden'); }
+document.getElementById('inspectClose').addEventListener('click', closeInspect);
 function words(v, pairs) { for (var k = 0; k < pairs.length; k++) if (v <= pairs[k][0]) return pairs[k][1]; return pairs[pairs.length - 1][1]; }
 function showInspect(cell) {
   var x = Math.round(cell.cx), y = Math.round(cell.cy);
@@ -932,21 +1271,23 @@ function showInspect(cell) {
   inspectBody.innerHTML = '<b>' + place + '</b> · ' + wet + ' · ' + Math.round(tp) + '°C<br>' +
     'Elevation ' + e.toFixed(1) + ' m · soil ' + Math.round(w.soil[i] * 100) + '% · ' + grow +
     (w.snowIce[i] > 0.05 ? ' · snow lying' : '');
-  inspectCard.style.display = 'block';
+  inspectSheet.classList.remove('hidden');
+  dock.classList.add('hidden');
 }
 
 // ---------- controls ----------
 document.querySelectorAll('.lensBtn').forEach(function (b) {
   b.addEventListener('click', function () {
     document.querySelectorAll('.lensBtn').forEach(function (x) { x.classList.remove('on'); });
-    b.classList.add('on'); lens = b.dataset.lens; dirty = true;
+    b.classList.add('on'); lens = b.dataset.lens; albedoStale = true;
   });
 });
-document.querySelectorAll('.tool').forEach(function (b) {
+document.querySelectorAll('.tool[data-tool]').forEach(function (b) {
   b.addEventListener('click', function () {
-    document.querySelectorAll('.tool').forEach(function (x) { x.classList.remove('on'); });
+    document.querySelectorAll('.tool[data-tool]').forEach(function (x) { x.classList.remove('on'); });
     b.classList.add('on'); tool = b.dataset.tool;
-    if (tool !== 'inspect') inspectCard.style.display = 'none';
+    brushPop.classList.add('hidden');
+    if (tool !== 'inspect') closeInspect();
   });
 });
 document.querySelectorAll('.tBtn').forEach(function (b) {
@@ -956,26 +1297,53 @@ document.querySelectorAll('.tBtn').forEach(function (b) {
   });
 });
 var brushSizeEl = document.getElementById('brushSize');
+var brushBtnLabel = document.getElementById('brushBtnLabel');
 brushSizeEl.addEventListener('input', function () {
   brushRadius = parseInt(brushSizeEl.value, 10);
   document.getElementById('brushVal').textContent = brushRadius;
+  brushBtnLabel.textContent = 'Brush ' + brushRadius;
 });
+document.getElementById('brushBtn').addEventListener('click', function () {
+  worldMenu.classList.add('hidden');
+  brushPop.classList.toggle('hidden');
+});
+document.getElementById('menuBtn').addEventListener('click', function () {
+  brushPop.classList.add('hidden');
+  worldMenu.classList.toggle('hidden');
+});
+function afterNewWorld() {
+  N = world.size;
+  grassSrc = new Float32Array(N * N); treeSrc = new Float32Array(N * N);
+  buildTables();
+  buildDetail();
+  fitCamera();
+  camMoved = true;
+  albedoStale = true;
+  worldVersion++;
+  dirty = true; saveWorld(); refreshHud();
+}
 document.getElementById('newWorldBtn').addEventListener('click', function () {
+  worldMenu.classList.add('hidden');
   var s = window.prompt('Seed for the new continent (blank = any):', '');
   if (s === null) return;
   var seed = s.trim() === '' ? (Date.now() % 2147483647) >>> 0 : emHashStr(s.trim());
   world = createWorld({ seed: seed, mode: 'continent' });
-  N = world.size; off.width = N; off.height = N; img = offCtx.createImageData(N, N);
-  fitCamera(); dirty = true; saveWorld(); refreshHud();
+  afterNewWorld();
 });
 document.getElementById('blankBtn').addEventListener('click', function () {
+  worldMenu.classList.add('hidden');
   if (!window.confirm('Start a blank, flat world? The current world is replaced.')) return;
   world = createWorld({ seed: (Date.now() % 2147483647) >>> 0, mode: 'blank' });
-  N = world.size; off.width = N; off.height = N; img = offCtx.createImageData(N, N);
-  fitCamera(); dirty = true; saveWorld(); refreshHud();
+  afterNewWorld();
 });
 
 // ---------- main loop ----------
+// Sim ticks are batched per frame as before; rendering is now
+// demand-driven: the albedo rebuilds at most every 90 ms while
+// running (immediately when paused), the light pass runs when
+// the sun has actually moved, and the composite runs only when
+// something on screen changed. A paused world under a still
+// camera costs zero pixel work per frame.
 var lastTime = performance.now(), tickAcc = 0;
 function loop(now) {
   var dt = Math.min(250, now - lastTime); lastTime = now;
@@ -987,14 +1355,49 @@ function loop(now) {
       steps = Math.min(steps, 240); // frame-sliced budget: never spiral
       for (var s = 0; s < steps; s++) tickWorld(world);
       dirty = true;
+      worldVersion++;
       refreshHud();
     }
   }
-  render();
+  var needComposite = false;
+  if (albedoStale || worldVersion !== renderedVersion) {
+    if (speed === 0 || now - lastAlbedoAt > 90) {
+      renderAlbedo();
+      renderedVersion = worldVersion;
+      lastAlbedoAt = now;
+      needComposite = true;
+    }
+  }
+  var ch = continuousHour();
+  if (lightStale || Math.abs(ch - renderedHour) > 0.015) {
+    renderLight();
+    renderedHour = ch;
+    needComposite = true;
+  }
+  if (needComposite || camMoved) { composite(); camMoved = false; }
+  adaptResolution(now);
   requestAnimationFrame(loop);
 }
+buildTables();
+buildDetail();
+resize();
 refreshHud();
 requestAnimationFrame(loop);
+
+// Instrumentation hook: lets the headless render benchmark
+// (tests/render-bench.js) drive the shipped pipeline directly
+// and read its measured costs. Inert in normal use.
+window.__emergence = {
+  stats: function () {
+    return { R: R, albedoMs: perf.albedoMs, lightMs: perf.lightMs, ema: perf.ema };
+  },
+  renderAlbedo: renderAlbedo,
+  renderLight: renderLight,
+  composite: composite,
+  texture: function () { return litImg; },
+  detailCost: function () { var t0 = performance.now(); buildDetail(); albedoStale = true; return performance.now() - t0; }
+};
+
 </script>
 </body>
 </html>

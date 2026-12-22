@@ -15,7 +15,12 @@
     -webkit-tap-highlight-color: transparent;
     touch-action:none;
   }
-  #world { position:fixed; inset:0; width:100%; height:100%; display:block; background:#0a1a29; }
+  #world { position:fixed; inset:0; width:100%; height:100%; display:block; background:#0a1a29; z-index:1; }
+  /* 3D view (default since the Dec 22, 2026 pivot): a fixed
+     full-viewport layer under the same HUD/dock; the Three.js
+     canvas fills it. Map mode swaps visibility with #world. */
+  #view3d { position:fixed; inset:0; z-index:1; background:#0a1a29; }
+  #view3d canvas { display:block; width:100%; height:100%; touch-action:none; }
   .hidden { display:none !important; }
 
   .pill {
@@ -48,6 +53,10 @@
   .lensBtn.on { background:rgba(127,208,105,.22); border-color:rgba(127,208,105,.45); color:#eaffdf; }
   #menuBtn {
     font-family:inherit; width:36px; height:36px; font-size:16px; line-height:1; color:#cfe3c2;
+    cursor:pointer; flex:0 0 auto;
+  }
+  #viewBtn {
+    font-family:inherit; height:36px; padding:0 12px; font-size:12px; letter-spacing:.05em; color:#cfe3c2;
     cursor:pointer; flex:0 0 auto;
   }
   #worldMenu {
@@ -112,7 +121,8 @@
 </style>
 </head>
 <body>
-<canvas id="world"></canvas>
+<canvas id="world" class="hidden"></canvas>
+<div id="view3d"></div>
 
 <div id="topBar">
   <div id="titleBlock" class="pill">
@@ -121,7 +131,8 @@
     <div id="seedLine">EMRG-000000</div>
   </div>
   <div id="topRight">
-    <div id="lensBar" class="pill">
+    <button id="viewBtn" class="pill" title="Switch between the 3D world and the map">Map</button>
+    <div id="lensBar" class="pill hidden">
       <button class="lensBtn on" data-lens="living">Living</button>
       <button class="lensBtn" data-lens="elevation">Elevation</button>
       <button class="lensBtn" data-lens="moisture">Moisture</button>
@@ -738,6 +749,7 @@ var speed = 0; // 0 pause, 1 -> 12 sim-hours/s, 10 -> 120 sim-hours/s
 var cam = { scale: 4, ox: 0, oy: 0 };
 var fitScale = 4;
 var dirty = true; // save flag: set by edits and sim steps, cleared by saveWorld
+var viewMode = '3d'; // '3d' (default) or 'map' — the original 2D renderer is Map mode now (Dec 22, 2026 pivot)
 
 // ---------- camera framing ----------
 // The default frame fits the LAND (not the whole grid square)
@@ -1477,6 +1489,26 @@ document.getElementById('menuBtn').addEventListener('click', function () {
   brushPop.classList.add('hidden');
   worldMenu.classList.toggle('hidden');
 });
+// ---------- view toggle: 3D world <-> Map ----------
+// The 3D view is the default. Map mode is the original 2D
+// renderer, demoted but intact: it still carries the lenses
+// and the tap-to-inspect readout exactly as built. Switching
+// only flips which surface is visible and which renderer the
+// main loop feeds; the world, tools and save are shared.
+var viewBtn = document.getElementById('viewBtn');
+var view3dEl = document.getElementById('view3d');
+function setViewMode(m) {
+  viewMode = m;
+  var is3d = m === '3d';
+  canvas.classList.toggle('hidden', is3d);
+  view3dEl.classList.toggle('hidden', !is3d);
+  document.getElementById('lensBar').classList.toggle('hidden', is3d);
+  viewBtn.textContent = is3d ? 'Map' : '3D';
+  if (!is3d) { albedoStale = true; lightStale = true; camMoved = true; }
+  else if (window.__em3d) window.__em3d.resetView();
+}
+viewBtn.addEventListener('click', function () { setViewMode(viewMode === '3d' ? 'map' : '3d'); });
+
 function afterNewWorld() {
   N = world.size;
   grassSrc = new Float32Array(N * N); treeSrc = new Float32Array(N * N);
@@ -1526,7 +1558,12 @@ function loop(now) {
     }
   }
   var needComposite = false;
-  if (albedoStale || worldVersion !== renderedVersion) {
+  if (viewMode === '3d') {
+    // The 3D view (module script at the end of this file) owns
+    // rendering while active; the sim ticking above is shared.
+    // Map-mode passes resume untouched when George switches back.
+    if (window.__em3d) window.__em3d.frame(now);
+  } else if (albedoStale || worldVersion !== renderedVersion) {
     if (speed === 0 || now - lastAlbedoAt > 90) {
       renderAlbedo();
       renderedVersion = worldVersion;
@@ -1534,14 +1571,16 @@ function loop(now) {
       needComposite = true;
     }
   }
-  var ch = continuousHour();
-  if (lightStale || Math.abs(ch - renderedHour) > 0.015) {
-    renderLight();
-    renderedHour = ch;
-    needComposite = true;
+  if (viewMode !== '3d') {
+    var ch = continuousHour();
+    if (lightStale || Math.abs(ch - renderedHour) > 0.015) {
+      renderLight();
+      renderedHour = ch;
+      needComposite = true;
+    }
+    if (needComposite || camMoved) { composite(); camMoved = false; }
+    adaptResolution(now);
   }
-  if (needComposite || camMoved) { composite(); camMoved = false; }
-  adaptResolution(now);
   requestAnimationFrame(loop);
 }
 buildTables();
@@ -1565,6 +1604,577 @@ window.__emergence = {
   setTick: function (t) { world.tick = t; albedoStale = true; lightStale = true; },
   detailCost: function () { var t0 = performance.now(); buildDetail(); albedoStale = true; return performance.now() - t0; }
 };
+
+</script>
+<script type="module">
+import * as THREE from './three.module.js';
+
+// ============================================================
+// EMERGENCE — 3D VIEW (the Dec 22, 2026 pivot)
+// George: "top down isn't what I'm after. I want to be able to
+// do a 360 look around it." The 2D renderer became Map mode;
+// this module is now the default window into the same world.
+//
+// The simulation is untouched: this code only READS the field
+// stack (window.world) and writes through the shell's own
+// stampAt/showInspect, exactly like the Map pointer handlers.
+// All visual jitter comes from the sim core's seeded lattice
+// hash — no unseeded RNG anywhere in this file.
+//
+// Architecture:
+//   terrain — one PlaneGeometry mesh at sim resolution; vertex
+//     heights from the elevation field, surface texture from
+//     the SAME albedo pipeline the 2D realism passes built
+//     (renderAlbedo + its AO map), so the 3D palette is the
+//     map's palette, not a second invention. Real normals +
+//     a shadow-mapped sun give true 3D shading.
+//   water — a surface mesh built only over wet cells, each
+//     corner at the mean water-surface height (elevation +
+//     waterDepth) of its wet neighbours: the sea sits at 0,
+//     lakes sit at their own pooled levels, from the field.
+//   flora — InstancedMesh crowns/trunks on forested cells and
+//     instanced rocks on steep slopes, hash-sampled so the
+//     same world grows the same forest every load.
+//   sky — a gradient dome + fog driven by the sim's own sun
+//     cycle (continuousHour), dawn/dusk warmth included.
+// Rebuilds are throttled (fields -> geometry), never per frame.
+// ============================================================
+
+var W = window;
+var container = document.getElementById('view3d');
+
+var VSCALE = 0.5; // world units per elevation unit — the relief knob (sea 0, peaks ~ +25)
+
+var renderer = null, scene = null, camera = null;
+var sun = null, hemi = null, skyMat = null;
+var terrainMesh = null, terrainMat = null, terrainGeo = null;
+var waterMesh = null, waterMat = null;
+var trunks = null, crowns = null, rocksMesh = null;
+var ready = false, frames = 0;
+var placedTrees = 0, placedRocks = 0;
+
+var builtWorld = null, builtVersion = -1, lastBuild = 0;
+var floraDirty = true;
+
+// Adaptive quality ladder (headroom spent first, stepped down
+// only if real frame times run hot): pixel ratio, shadow size,
+// instance caps. Level 0 is the S25 target.
+var QLEVELS = [
+  { pr: 2.0,  shadow: 2048, trees: 6000, rocks: 900 },
+  { pr: 1.5,  shadow: 1024, trees: 4200, rocks: 650 },
+  { pr: 1.25, shadow: 0,    trees: 2800, rocks: 450 },
+  { pr: 1.0,  shadow: 0,    trees: 1800, rocks: 300 }
+];
+var qLevel = 0, emaDt = 16, lastQChange = 0;
+var MAXT = 6500, MAXR = 1000;
+
+// ---------- field helpers (read-only) ----------
+function elevAt(gx, gy) { // bilinear elevation, in world units
+  var w = W.world, n = w.size, e = w.elevation;
+  gx = clamp(gx, 0, n - 1.001); gy = clamp(gy, 0, n - 1.001);
+  var x0 = Math.floor(gx), y0 = Math.floor(gy), fx = gx - x0, fy = gy - y0;
+  var i = y0 * n + x0;
+  var a = e[i], b = e[i + 1], c = e[i + n], d = e[i + n + 1];
+  return (a + (b - a) * fx + (c - a) * fy + (a - b - c + d) * fx * fy) * VSCALE;
+}
+
+// ---------- terrain ----------
+function buildTerrain() {
+  var w = W.world, n = w.size;
+  if (!terrainGeo || terrainGeo.parameters.width !== n) {
+    if (terrainMesh) { scene.remove(terrainMesh); terrainGeo.dispose(); }
+    terrainGeo = new THREE.PlaneGeometry(n, n, n - 1, n - 1);
+    terrainGeo.rotateX(-Math.PI / 2);
+    terrainMesh = new THREE.Mesh(terrainGeo, terrainMat);
+    terrainMesh.castShadow = true;
+    terrainMesh.receiveShadow = true;
+    terrainMesh.frustumCulled = false;
+    scene.add(terrainMesh);
+  }
+  // PlaneGeometry vertex order is row-major (iy, ix), which is
+  // exactly the field index order y*N+x after the rotateX.
+  var pos = terrainGeo.attributes.position;
+  for (var i = 0; i < pos.count; i++) pos.setY(i, w.elevation[i] * VSCALE);
+  pos.needsUpdate = true;
+  terrainGeo.computeVertexNormals();
+}
+
+// The terrain texture IS the 2D albedo pass (same materials:
+// moisture palette, slope rock, sand, snow, canopy), with the
+// pass's ambient-occlusion map multiplied in — 3D light and
+// shadow-mapping supply the rest of the shading, so the baked
+// hillshade/light pass is deliberately NOT reused (it would
+// double-shade). Lens is forced to 'living' for the 3D read
+// and restored after.
+var albedoCanvas = null, albedoCtx = null, albedoImg = null, albedoTex = null;
+function updateTexture() {
+  var prevLens = W.lens;
+  W.lens = 'living';
+  W.renderAlbedo();
+  W.lens = prevLens;
+  var R = W.R, up = W.up, A = W.albedoRGB;
+  if (!albedoCanvas || albedoCanvas.width !== R) {
+    albedoCanvas = document.createElement('canvas');
+    albedoCanvas.width = R; albedoCanvas.height = R;
+    albedoCtx = albedoCanvas.getContext('2d');
+    albedoImg = albedoCtx.createImageData(R, R);
+    if (albedoTex) albedoTex.dispose();
+    albedoTex = new THREE.CanvasTexture(albedoCanvas);
+    albedoTex.colorSpace = THREE.SRGBColorSpace;
+    albedoTex.anisotropy = 4;
+    terrainMat.map = albedoTex;
+    terrainMat.needsUpdate = true;
+  }
+  var d = albedoImg.data;
+  for (var p = 0, q = 0; p < R * R; p++, q += 4) {
+    var ao = up.ao[p];
+    d[q] = A[p * 3] * ao; d[q + 1] = A[p * 3 + 1] * ao; d[q + 2] = A[p * 3 + 2] * ao; d[q + 3] = 255;
+  }
+  albedoCtx.putImageData(albedoImg, 0, 0);
+  albedoTex.needsUpdate = true;
+}
+
+// ---------- water: a surface only where the field is wet ----------
+function buildWater() {
+  var w = W.world, n = w.size, e = w.elevation, wd = w.waterDepth;
+  var CW = n + 1;
+  var ch = new Float32Array(CW * CW), cc = new Uint8Array(CW * CW);
+  var i, x, y;
+  for (y = 0; y < n; y++) for (x = 0; x < n; x++) {
+    i = y * n + x;
+    if (wd[i] <= 0.05) continue;
+    var s = e[i] + wd[i]; // this cell's own water-surface height
+    var c00 = y * CW + x;
+    ch[c00] += s; cc[c00]++;
+    ch[c00 + 1] += s; cc[c00 + 1]++;
+    ch[c00 + CW] += s; cc[c00 + CW]++;
+    ch[c00 + CW + 1] += s; cc[c00 + CW + 1]++;
+  }
+  var cornerIndex = new Int32Array(CW * CW).fill(-1);
+  var positions = [];
+  for (var c = 0; c < CW * CW; c++) {
+    if (!cc[c]) continue;
+    cornerIndex[c] = positions.length / 3;
+    var cx = c % CW, cy = (c / CW) | 0;
+    positions.push(cx - n / 2, (ch[c] / cc[c]) * VSCALE + 0.04, cy - n / 2);
+  }
+  var indices = [];
+  for (y = 0; y < n; y++) for (x = 0; x < n; x++) {
+    i = y * n + x;
+    if (wd[i] <= 0.05) continue;
+    var a = cornerIndex[y * CW + x], b = cornerIndex[y * CW + x + 1];
+    var d2 = cornerIndex[(y + 1) * CW + x], f = cornerIndex[(y + 1) * CW + x + 1];
+    if (a < 0 || b < 0 || d2 < 0 || f < 0) continue;
+    indices.push(a, d2, b, b, d2, f);
+  }
+  var geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  geo.setIndex(indices);
+  geo.computeVertexNormals();
+  if (!waterMesh) {
+    waterMesh = new THREE.Mesh(geo, waterMat);
+    waterMesh.receiveShadow = true;
+    waterMesh.frustumCulled = false;
+    scene.add(waterMesh);
+  } else {
+    waterMesh.geometry.dispose();
+    waterMesh.geometry = geo;
+  }
+}
+
+// ---------- flora & rocks: instanced, hash-sampled ----------
+var dummy = null, tmpColor = null;
+function buildFlora() {
+  var w = W.world, n = w.size, seed = w.seed;
+  var Q = QLEVELS[qLevel];
+  var cand = [];
+  var i, x, y;
+  for (y = 0; y < n; y++) for (x = 0; x < n; x++) {
+    i = y * n + x;
+    if (w.vegType[i] === 2 && w.vegetation[i] > 0.22 && w.elevation[i] > 0.3 && w.waterDepth[i] < 0.05) {
+      cand.push(i);
+      if (w.vegetation[i] > 0.68) cand.push(i); // dense stands earn a second crown
+    }
+  }
+  var frac = Math.min(1, Q.trees / Math.max(1, cand.length));
+  placedTrees = 0;
+  for (var c = 0; c < cand.length && placedTrees < MAXT; c++) {
+    i = cand[c];
+    x = i % n; y = (i / n) | 0;
+    var h1 = latticeHash(x * 3 + c, y * 7, seed ^ 0x5eed);
+    if (h1 > frac) continue;
+    var jx = latticeHash(x, y, seed + 101), jz = latticeHash(x, y, seed + 202);
+    var gx = x + (jx - 0.5) * 0.8, gy = y + (jz - 0.5) * 0.8;
+    var s = (0.8 + latticeHash(x, y, seed + 303) * 0.9) * (0.7 + w.vegetation[i] * 0.5);
+    dummy.position.set(gx - n / 2, elevAt(gx, gy) - 0.06, gy - n / 2);
+    dummy.rotation.set(0, h1 * 6.283, 0);
+    dummy.scale.set(s, s * (0.9 + latticeHash(x, y, seed + 404) * 0.35), s);
+    dummy.updateMatrix();
+    trunks.setMatrixAt(placedTrees, dummy.matrix);
+    crowns.setMatrixAt(placedTrees, dummy.matrix);
+    // Crown colour: arid olive -> deep green by the cell's own
+    // moisture, jittered per tree by the seeded hash.
+    var mo = w.moisture[i], jt = (latticeHash(x, y, seed + 505) - 0.5) * 0.10;
+    tmpColor.setRGB(
+      clamp(lerp(0.40, 0.13, mo) + jt, 0, 1),
+      clamp(lerp(0.38, 0.30, mo) + jt, 0, 1),
+      clamp(lerp(0.15, 0.09, mo) + jt * 0.5, 0, 1),
+      THREE.SRGBColorSpace);
+    crowns.setColorAt(placedTrees, tmpColor);
+    placedTrees++;
+  }
+  trunks.count = placedTrees; crowns.count = placedTrees;
+  trunks.instanceMatrix.needsUpdate = true;
+  crowns.instanceMatrix.needsUpdate = true;
+  if (crowns.instanceColor) crowns.instanceColor.needsUpdate = true;
+
+  // Rocks where the land is steep: slope from the elevation
+  // gradient, sampled with the same hash discipline.
+  var rcand = [];
+  for (y = 1; y < n - 1; y++) for (x = 1; x < n - 1; x++) {
+    i = y * n + x;
+    if (w.elevation[i] < 0.5 || w.waterDepth[i] > 0.05) continue;
+    var sl = Math.abs(w.elevation[i + 1] - w.elevation[i - 1]) + Math.abs(w.elevation[i + n] - w.elevation[i - n]);
+    if (sl > 2.1) rcand.push(i);
+  }
+  var rfrac = Math.min(1, Q.rocks / Math.max(1, rcand.length));
+  placedRocks = 0;
+  for (var rc = 0; rc < rcand.length && placedRocks < MAXR; rc++) {
+    i = rcand[rc];
+    x = i % n; y = (i / n) | 0;
+    var rh = latticeHash(x * 5, y * 3, seed ^ 0x90cc);
+    if (rh > rfrac) continue;
+    var rjx = latticeHash(x, y, seed + 606), rjz = latticeHash(x, y, seed + 707);
+    var rgx = x + (rjx - 0.5) * 0.7, rgy = y + (rjz - 0.5) * 0.7;
+    var rs = 0.45 + latticeHash(x, y, seed + 808) * 1.25;
+    dummy.position.set(rgx - n / 2, elevAt(rgx, rgy) + rs * 0.12, rgy - n / 2);
+    dummy.rotation.set(rh * 3.1, rh * 6.283, rh * 2.2);
+    dummy.scale.set(rs, rs * 0.72, rs);
+    dummy.updateMatrix();
+    rocksMesh.setMatrixAt(placedRocks, dummy.matrix);
+    placedRocks++;
+  }
+  rocksMesh.count = placedRocks;
+  rocksMesh.instanceMatrix.needsUpdate = true;
+  floraDirty = false;
+}
+
+function fullRebuild(now) {
+  buildTerrain();
+  updateTexture();
+  buildWater();
+  buildFlora();
+  builtWorld = W.world;
+  builtVersion = W.worldVersion;
+  lastBuild = now;
+}
+
+// ---------- sky, sun, water colour: the sim's own day ----------
+var SKY = {
+  dayTop: new THREE.Color(0.20, 0.42, 0.72), dayHor: new THREE.Color(0.74, 0.85, 0.93),
+  duskHor: new THREE.Color(0.98, 0.60, 0.32),
+  nightTop: new THREE.Color(0.012, 0.03, 0.08), nightHor: new THREE.Color(0.05, 0.10, 0.19),
+  dayBot: new THREE.Color(0.36, 0.44, 0.48), nightBot: new THREE.Color(0.02, 0.04, 0.07)
+};
+var _top = new THREE.Color(), _hor = new THREE.Color(), _bot = new THREE.Color();
+var _sunDir = new THREE.Vector3(), _moonDir = new THREE.Vector3(-0.45, 0.62, -0.55);
+function sunState() {
+  var ch = W.continuousHour();
+  var dayT = clamp(Math.sin((ch - 5.5) / 24 * Math.PI * 2) * 0.5 + 0.52, 0, 1);
+  var warmF = clamp(1 - Math.abs(ch - 7.2) / 2.4, 0, 1) * 0.55 + clamp(1 - Math.abs(ch - 17.8) / 2.4, 0, 1);
+  return { ch: ch, dayT: dayT, warmF: warmF };
+}
+function updateSkyAndSun(now) {
+  var st = sunState(), dayT = st.dayT, warmF = st.warmF;
+  _top.copy(SKY.nightTop).lerp(SKY.dayTop, dayT);
+  _hor.copy(SKY.nightHor).lerp(SKY.dayHor, dayT).lerp(SKY.duskHor, warmF * 0.75 * clamp(dayT * 1.7, 0, 1));
+  _bot.copy(SKY.nightBot).lerp(SKY.dayBot, dayT);
+  skyMat.uniforms.top.value.copy(_top);
+  skyMat.uniforms.mid.value.copy(_hor);
+  skyMat.uniforms.bot.value.copy(_bot);
+  scene.fog.color.copy(_hor);
+  // Sun path: rises east (6h), crosses south, sets west (18h) —
+  // the same cycle the 2D light pass shaded by. By night the
+  // directional light becomes the moon, dim and cool.
+  var elA = (st.ch - 6) / 12 * Math.PI;
+  _sunDir.set(Math.cos(elA) * 0.85, Math.sin(elA), 0.5);
+  if (dayT < 0.98) _sunDir.lerp(_moonDir, 1 - dayT);
+  _sunDir.normalize();
+  sun.position.copy(_sunDir).multiplyScalar(420);
+  sun.intensity = lerp(0.22, 1.35, dayT);
+  sun.color.setRGB(1, 1, 1).lerp(tmpColor.setRGB(1.0, 0.68, 0.40, THREE.SRGBColorSpace), warmF * 0.65 * dayT);
+  if (dayT < 0.5) sun.color.lerp(tmpColor.setRGB(0.62, 0.72, 0.95, THREE.SRGBColorSpace), (0.5 - dayT) * 1.2);
+  hemi.intensity = lerp(0.20, 0.55, dayT);
+  hemi.color.copy(_top).lerp(tmpColor.setRGB(1, 1, 1), 0.35);
+  // Water mirrors the sky — the pass-2 reflection palette,
+  // verbatim: steel blue at noon, gold at dawn/dusk, near-black
+  // at night. Opacity breathes a little (visual only).
+  var skyR = lerp(lerp(14, 104, dayT), 214, warmF * 0.65);
+  var skyG = lerp(lerp(24, 148, dayT), 148, warmF * 0.65);
+  var skyB = lerp(lerp(44, 192, dayT), 96, warmF * 0.65);
+  waterMat.color.setRGB(skyR / 255 * 0.92, skyG / 255 * 0.92, skyB / 255 * 0.92, THREE.SRGBColorSpace);
+  waterMat.opacity = 0.80 + Math.sin(now * 0.0011) * 0.03;
+}
+
+// ---------- camera & controls (custom, touch-first) ----------
+var sph = { r: 175, th: 0.85, ph: 1.0 }, sphG = { r: 175, th: 0.85, ph: 1.0 };
+var tgt = null, tgtG = null;
+function resetView(snap) {
+  var n = W.world.size;
+  var bb = W.landBBox ? W.landBBox() : null;
+  var cx = n / 2, cy = n / 2, bw = n * 0.7, bh = n * 0.7;
+  if (bb) {
+    cx = (bb.x0 + bb.x1 + 1) / 2; cy = (bb.y0 + bb.y1 + 1) / 2;
+    bw = Math.max(20, bb.x1 - bb.x0 + 1); bh = Math.max(20, bb.y1 - bb.y0 + 1);
+  }
+  tgtG.set(cx - n / 2, elevAt(cx, cy), cy - n / 2);
+  sphG.r = clamp(Math.max(bw, bh) * 1.85, 70, 300);
+  sphG.th = 0.85; sphG.ph = 0.99;
+  if (snap) { sph.r = sphG.r; sph.th = sphG.th; sph.ph = sphG.ph; tgt.copy(tgtG); }
+}
+function panBy(dxPx, dyPx) {
+  var s = sph.r * 0.0016;
+  var rx = Math.cos(sph.th), rz = -Math.sin(sph.th);       // camera right, on the ground
+  var fx = -Math.sin(sph.th), fz = -Math.cos(sph.th);      // camera forward, on the ground
+  tgtG.x += -rx * dxPx * s + fx * dyPx * s;
+  tgtG.z += -rz * dxPx * s + fz * dyPx * s;
+  var lim = W.world.size * 0.8;
+  tgtG.x = clamp(tgtG.x, -lim, lim);
+  tgtG.z = clamp(tgtG.z, -lim, lim);
+}
+var raycaster = null, ndc = null;
+function pickCell(ev) {
+  var rect = renderer.domElement.getBoundingClientRect();
+  ndc.x = ((ev.clientX - rect.left) / rect.width) * 2 - 1;
+  ndc.y = -((ev.clientY - rect.top) / rect.height) * 2 + 1;
+  raycaster.setFromCamera(ndc, camera);
+  var hits = raycaster.intersectObject(terrainMesh, false);
+  if (!hits.length && waterMesh) hits = raycaster.intersectObject(waterMesh, false);
+  if (!hits.length) return null;
+  var p = hits[0].point, n = W.world.size;
+  return { cx: p.x + n / 2, cy: p.z + n / 2 };
+}
+var pointers3 = new Map();
+var lastPinch3 = 0, lastMid3 = null, painting3 = false, downInfo = null;
+function bindControls() {
+  var el = renderer.domElement;
+  el.addEventListener('pointerdown', function (ev) {
+    try { el.setPointerCapture(ev.pointerId); } catch (e) {}
+    pointers3.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
+    if (pointers3.size === 1) {
+      downInfo = { moved: 0, t: performance.now() };
+      if (W.tool !== 'inspect') { painting3 = true; var c = pickCell(ev); if (c) W.stampAt(c); }
+    } else { painting3 = false; }
+  });
+  el.addEventListener('pointermove', function (ev) {
+    if (!pointers3.has(ev.pointerId)) return;
+    var prev = pointers3.get(ev.pointerId);
+    var dx = ev.clientX - prev.x, dy = ev.clientY - prev.y;
+    pointers3.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
+    if (downInfo) downInfo.moved += Math.abs(dx) + Math.abs(dy);
+    if (pointers3.size === 2) {
+      var pts = Array.from(pointers3.values());
+      var dist = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
+      var mid = { x: (pts[0].x + pts[1].x) / 2, y: (pts[0].y + pts[1].y) / 2 };
+      if (lastPinch3 > 0 && lastMid3) {
+        sphG.r = clamp(sphG.r * (lastPinch3 / dist), 5, 340);
+        panBy(mid.x - lastMid3.x, mid.y - lastMid3.y);
+      }
+      lastPinch3 = dist; lastMid3 = mid;
+      return;
+    }
+    if (painting3) { var c = pickCell(ev); if (c) W.stampAt(c); return; }
+    if (!ev.buttons) return;
+    if (ev.buttons === 2 || ev.shiftKey) { panBy(dx, dy); return; }
+    sphG.th -= dx * 0.0052;
+    sphG.ph = clamp(sphG.ph - dy * 0.0052, 0.10, 1.45);
+  });
+  function endP3(ev) {
+    var wasTap = pointers3.size === 1 && downInfo && downInfo.moved < 8 && performance.now() - downInfo.t < 350;
+    pointers3.delete(ev.pointerId);
+    if (pointers3.size < 2) { lastPinch3 = 0; lastMid3 = null; }
+    if (pointers3.size === 0) {
+      if (painting3) { painting3 = false; if (W.saveWorld) W.saveWorld(); }
+      else if (wasTap && W.tool === 'inspect') { var c = pickCell(ev); if (c) W.showInspect(c); }
+      downInfo = null;
+    }
+  }
+  el.addEventListener('pointerup', endP3);
+  el.addEventListener('pointercancel', endP3);
+  el.addEventListener('wheel', function (ev) {
+    ev.preventDefault();
+    sphG.r = clamp(sphG.r * (ev.deltaY > 0 ? 1.13 : 0.885), 5, 340);
+  }, { passive: false });
+  el.addEventListener('dblclick', function () { resetView(false); });
+  el.addEventListener('contextmenu', function (ev) { ev.preventDefault(); });
+}
+
+// ---------- adaptive quality ----------
+function applyQuality() {
+  var Q = QLEVELS[qLevel];
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, Q.pr));
+  if (Q.shadow > 0) {
+    sun.castShadow = true;
+    if (sun.shadow.mapSize.x !== Q.shadow) {
+      sun.shadow.mapSize.set(Q.shadow, Q.shadow);
+      if (sun.shadow.map) { sun.shadow.map.dispose(); sun.shadow.map = null; }
+    }
+  } else {
+    sun.castShadow = false;
+  }
+  floraDirty = true;
+}
+
+// ---------- frame (driven by the shell's main loop) ----------
+var lastFrameNow = 0;
+function frame(now) {
+  if (!ready) return;
+  var dt = Math.min(100, now - (lastFrameNow || now));
+  lastFrameNow = now;
+  var w = W.world;
+  if (w !== builtWorld) { fullRebuild(now); resetView(true); }
+  else {
+    var throttle = qLevel >= 2 ? 260 : 130;
+    if ((W.worldVersion !== builtVersion || floraDirty) && now - lastBuild > throttle) fullRebuild(now);
+  }
+  // Damped camera: goals ease, the view glides.
+  var k = 1 - Math.exp(-dt / 110);
+  sph.r += (sphG.r - sph.r) * k;
+  sph.th += (sphG.th - sph.th) * k;
+  sph.ph += (sphG.ph - sph.ph) * k;
+  tgt.x += (tgtG.x - tgt.x) * k;
+  tgt.z += (tgtG.z - tgt.z) * k;
+  var n = w.size;
+  tgt.y = elevAt(tgt.x + n / 2, tgt.z + n / 2); // the look-at point rides the ground
+  var sp = Math.sin(sph.ph);
+  camera.position.set(
+    tgt.x + sph.r * sp * Math.sin(sph.th),
+    tgt.y + sph.r * Math.cos(sph.ph),
+    tgt.z + sph.r * sp * Math.cos(sph.th));
+  // Never sink into the hillside: the camera stays above the
+  // terrain directly beneath it, so descending into a valley
+  // and looking up at a ridge works without clipping through.
+  var gY = elevAt(camera.position.x + n / 2, camera.position.z + n / 2) + 1.5;
+  if (camera.position.y < gY) camera.position.y = gY;
+  camera.lookAt(tgt.x, tgt.y + 0.5, tgt.z);
+  updateSkyAndSun(now);
+  renderer.render(scene, camera);
+  frames++;
+  // Quality governor: real frame intervals, hysteresis both ways.
+  emaDt = emaDt * 0.95 + dt * 0.05;
+  if (now - lastQChange > 3000 && emaDt > 27 && qLevel < QLEVELS.length - 1) { qLevel++; applyQuality(); lastQChange = now; }
+  else if (now - lastQChange > 7000 && emaDt < 11.5 && qLevel > 0) { qLevel--; applyQuality(); lastQChange = now; }
+}
+
+// ---------- boot probe (headless verification hook) ----------
+function probe() {
+  renderer.render(scene, camera);
+  var gl = renderer.getContext();
+  var wpx = gl.drawingBufferWidth, hpx = gl.drawingBufferHeight;
+  var colors = new Set(), sum = 0, px = new Uint8Array(4);
+  for (var sy = 0; sy < 16; sy++) for (var sx = 0; sx < 16; sx++) {
+    gl.readPixels(((sx + 0.5) / 16 * wpx) | 0, ((sy + 0.5) / 16 * hpx) | 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px);
+    colors.add((px[0] << 16) | (px[1] << 8) | px[2]);
+    sum += px[0] + px[1] + px[2];
+  }
+  return { distinct: colors.size, mean: sum / (256 * 3), frames: frames, qLevel: qLevel, trees: placedTrees, rocks: placedRocks };
+}
+
+// ---------- init ----------
+function init() {
+  renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, QLEVELS[0].pr));
+  renderer.setSize(window.innerWidth, window.innerHeight);
+  // Shadow decision (measured-scene call, Dec 22, 2026): the
+  // scene is one 16k-vertex terrain + instanced flora, small
+  // enough that a 2048px PCF-soft shadow map is affordable on
+  // S25-class GPUs, and real cast shadows are the single
+  // biggest depth cue the 2D passes faked. So: shadow map ON,
+  // with the ray-marched/AO shading still baked under it via
+  // the albedo texture. The quality ladder sheds it first if
+  // frame times run hot.
+  renderer.shadowMap.enabled = true;
+  renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+  container.appendChild(renderer.domElement);
+
+  scene = new THREE.Scene();
+  scene.fog = new THREE.Fog(0xbcd9ea, 240, 1100);
+  camera = new THREE.PerspectiveCamera(55, window.innerWidth / window.innerHeight, 0.1, 4200);
+  tgt = new THREE.Vector3(0, 0, 0);
+  tgtG = new THREE.Vector3(0, 0, 0);
+
+  hemi = new THREE.HemisphereLight(0xbdd7ee, 0x54503a, 0.5);
+  scene.add(hemi);
+  sun = new THREE.DirectionalLight(0xffffff, 1.2);
+  sun.castShadow = true;
+  sun.shadow.mapSize.set(QLEVELS[0].shadow, QLEVELS[0].shadow);
+  var sc = sun.shadow.camera;
+  sc.left = -120; sc.right = 120; sc.top = 120; sc.bottom = -120; sc.near = 50; sc.far = 950;
+  sun.shadow.bias = -0.0006;
+  sun.shadow.normalBias = 0.6;
+  scene.add(sun);
+  scene.add(sun.target);
+
+  skyMat = new THREE.ShaderMaterial({
+    side: THREE.BackSide, depthWrite: false, fog: false,
+    uniforms: { top: { value: new THREE.Color(0.2, 0.42, 0.72) }, mid: { value: new THREE.Color(0.74, 0.85, 0.93) }, bot: { value: new THREE.Color(0.36, 0.44, 0.48) } },
+    vertexShader: 'varying vec3 vP; void main(){ vP = position; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }',
+    fragmentShader: 'varying vec3 vP; uniform vec3 top; uniform vec3 mid; uniform vec3 bot; void main(){ float h = normalize(vP).y; vec3 c = h > 0.0 ? mix(mid, top, pow(h, 0.62)) : mix(mid, bot, pow(-h, 0.5)); gl_FragColor = vec4(c, 1.0); }'
+  });
+  scene.add(new THREE.Mesh(new THREE.SphereGeometry(1600, 24, 12), skyMat));
+
+  terrainMat = new THREE.MeshStandardMaterial({ roughness: 1.0, metalness: 0.0 });
+  waterMat = new THREE.MeshStandardMaterial({ roughness: 0.12, metalness: 0.0, transparent: true, opacity: 0.8 });
+
+  dummy = new THREE.Object3D();
+  tmpColor = new THREE.Color();
+  var trunkGeo = new THREE.CylinderGeometry(0.10, 0.16, 1.15, 5);
+  trunkGeo.translate(0, 0.575, 0);
+  var crownGeo = new THREE.IcosahedronGeometry(1.3, 1);
+  crownGeo.translate(0, 2.15, 0);
+  trunks = new THREE.InstancedMesh(trunkGeo, new THREE.MeshStandardMaterial({ color: 0x6e4a2c, roughness: 1 }), MAXT);
+  crowns = new THREE.InstancedMesh(crownGeo, new THREE.MeshStandardMaterial({ roughness: 1 }), MAXT);
+  trunks.castShadow = true; crowns.castShadow = true;
+  trunks.frustumCulled = false; crowns.frustumCulled = false;
+  scene.add(trunks); scene.add(crowns);
+  rocksMesh = new THREE.InstancedMesh(
+    new THREE.DodecahedronGeometry(0.62, 0),
+    new THREE.MeshStandardMaterial({ color: 0x8d877b, roughness: 1, flatShading: true }), MAXR);
+  rocksMesh.castShadow = true; rocksMesh.receiveShadow = true;
+  rocksMesh.frustumCulled = false;
+  scene.add(rocksMesh);
+
+  raycaster = new THREE.Raycaster();
+  ndc = new THREE.Vector2();
+  bindControls();
+  window.addEventListener('resize', function () {
+    if (!renderer) return;
+    camera.aspect = window.innerWidth / window.innerHeight;
+    camera.updateProjectionMatrix();
+    renderer.setSize(window.innerWidth, window.innerHeight);
+  });
+  resetView(true);
+  ready = true;
+}
+
+try {
+  init();
+  W.__em3d = {
+    frame: frame,
+    resetView: function () { resetView(false); },
+    probe: probe,
+    get ready() { return ready; },
+    get frames() { return frames; }
+  };
+} catch (err) {
+  // WebGL unavailable or the vendored module failed: fall back
+  // to Map mode rather than a dead page. (Boot is verified
+  // headless in tests/boot-3d.js, so this is a belt, not the
+  // braces.)
+  if (window.console && console.error) console.error('Emergence 3D failed to boot:', err);
+  container.classList.add('hidden');
+  if (W.setViewMode) W.setViewMode('map');
+}
 
 </script>
 </body>

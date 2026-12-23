@@ -117,12 +117,26 @@
     position:absolute; top:6px; right:6px; width:32px; height:32px; border-radius:9px;
     background:transparent; border:none; color:#9db892; font-size:15px; cursor:pointer; font-family:inherit;
   }
+  /* ---------- quiet markers (zoom ladder, Dec 23, 2026): a small
+     budgeted set of screen-space pins over the 3D view, shown in
+     the orbit and descent bands, gone at ground level ---------- */
+  #markers3d { position:fixed; inset:0; z-index:4; pointer-events:none; overflow:hidden; }
+  .mk3 {
+    position:absolute; left:0; top:0; transform:translate(-50%,-150%);
+    pointer-events:auto; display:flex; align-items:center; gap:5px;
+    background:rgba(9,19,14,.55); border:1px solid rgba(160,215,170,.35); color:#e9f2e4;
+    border-radius:999px; padding:3px 9px 3px 5px; font-family:inherit; font-size:10.5px;
+    letter-spacing:.02em; cursor:pointer; white-space:nowrap;
+  }
+  .mk3 .dot { width:7px; height:7px; border-radius:50%; background:#ffd9a0; box-shadow:0 0 6px rgba(255,217,160,.85); flex:0 0 auto; }
+  .mk3.derived .dot { background:#9fd0ff; box-shadow:0 0 6px rgba(159,208,255,.85); }
   @media (prefers-reduced-motion: reduce) { * { transition:none !important; } }
 </style>
 </head>
 <body>
 <canvas id="world" class="hidden"></canvas>
 <div id="view3d"></div>
+<div id="markers3d"></div>
 
 <div id="topBar">
   <div id="titleBlock" class="pill">
@@ -1476,6 +1490,14 @@ function showInspect(cell) {
   inspectSheet.classList.remove('hidden');
   dock.classList.add('hidden');
 }
+// The 3D module's quiet markers open the same sheet with their
+// own readout: the field values behind the marker, tagged
+// simulated or derived (zoom ladder, Dec 23, 2026).
+function showInspectHtml(html) {
+  inspectBody.innerHTML = html;
+  inspectSheet.classList.remove('hidden');
+  dock.classList.add('hidden');
+}
 
 // ---------- controls ----------
 document.querySelectorAll('.lensBtn').forEach(function (b) {
@@ -1532,6 +1554,7 @@ function setViewMode(m) {
   var is3d = m === '3d';
   canvas.classList.toggle('hidden', is3d);
   view3dEl.classList.toggle('hidden', !is3d);
+  document.getElementById('markers3d').classList.toggle('hidden', !is3d);
   document.getElementById('lensBar').classList.toggle('hidden', is3d);
   viewBtn.textContent = is3d ? 'Map' : '3D';
   if (!is3d) { albedoStale = true; lightStale = true; camMoved = true; }
@@ -1903,9 +1926,26 @@ function makePhotoUniforms() {
     uTexSnow: { value: dummyC }, uTexSnowN: { value: dummyN },
     uMask1: { value: dummyC }, uMask2: { value: dummyC }, uAO: { value: dummyC },
     uPhotoOn: { value: 0 },
-    uTileNear: { value: 16.0 }, uTileFar: { value: 64.0 }
+    uTileNear: { value: 16.0 }, uTileFar: { value: 64.0 },
+    // Zoom ladder (Dec 23, 2026): the orbital skin and its
+    // cross-fade, the field texture (R flow accumulation,
+    // G vegetation, B moisture), the previous vegetation
+    // snapshot for forest creep, and the atmosphere terms.
+    // All inert (weights 0) until the ladder block bakes and
+    // drives them, so the pre-ladder look is the default.
+    uSkin: { value: dummyC }, uSkinPrev: { value: dummyC },
+    uSkinW: { value: 0 }, uSkinFade: { value: 1 },
+    uNoise: { value: dummyC }, uNormBoost: { value: 0 },
+    uFlowTex: { value: dummyC }, uVegPrevTex: { value: dummyC },
+    uCreepAmt: { value: 0 },
+    uSunDirW: { value: new THREE.Vector3(0, 1, 0) },
+    uAtmoTint: { value: new THREE.Color(0.5, 0.65, 0.8) }, uAtmoAmt: { value: 0 }
   };
 }
+// Ladder-only uniforms the terrain material does not need (the
+// water glint reads the same field texture object through
+// photoUniforms.uFlowTex, shared by reference).
+var ladderU = { uGlintAmt: { value: 0 }, uTimeW: { value: 0 }, uReducedW: { value: 0 } };
 
 function makePhotoTexture(img) {
   var t = new THREE.Texture(img);
@@ -2231,10 +2271,12 @@ function buildWater() {
   }
   var cornerIndex = new Int32Array(CW * CW).fill(-1);
   var positions = [];
+  var wuvs = []; // grid uv per corner, for the ladder's flow-glint sampling
   for (var c = 0; c < CW * CW; c++) {
     if (!cc[c]) continue;
     cornerIndex[c] = positions.length / 3;
     var cx = c % CW, cy = (c / CW) | 0;
+    wuvs.push(cx / n, 1 - cy / n);
     // Corners on the pole rows converge on the pole point: hand
     // them the pole's single height (globe-fixes pass) so the
     // water cap is one point like the terrain cap.
@@ -2254,6 +2296,7 @@ function buildWater() {
   }
   var geo = new THREE.BufferGeometry();
   geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  geo.setAttribute('uv', new THREE.Float32BufferAttribute(wuvs, 2));
   geo.setIndex(indices);
   geo.computeVertexNormals();
   // Water corners are shared between cells, but the corner at
@@ -2441,8 +2484,19 @@ function fullRebuild(now) {
   buildTerrain();
   updateTexture();
   buildWater();
-  buildFlora();
-  buildGrass();
+  // Zoom ladder: the derived layers follow every rebuild (the
+  // D8 flow and field texture are cheap; the skin and cloud
+  // bakes are cadence-gated inside their own functions). At
+  // orbit the flora and grass rebuilds are SUSPENDED (ladder
+  // orbit state): they are invisible there, and the deferred
+  // build runs once when the camera leaves the orbital band.
+  computeFlow();
+  queueSkinBake();
+  queueCloudBake();
+  if (!ladderOrbit) {
+    buildFlora();
+    buildGrass();
+  }
   // Life is placed ONCE per world (Copilot audit fix, Dec 22,
   // 2026): rebuilds fire on every sim tick batch, and placing
   // the herd again each time reset its state mid-settle, so the
@@ -2577,6 +2631,14 @@ function updateSkyAndSun(now) {
   var skyB = lerp(lerp(44, 192, dayT), 96, warmF * 0.65);
   waterMat.color.setRGB(skyR / 255 * 0.92, skyG / 255 * 0.92, skyB / 255 * 0.92, THREE.SRGBColorSpace);
   waterMat.opacity = 0.80 + Math.sin(now * 0.0011) * 0.03;
+  // Zoom ladder: the terrain's atmosphere term and the cloud
+  // and halo shells read the same sun and horizon colour.
+  if (photoUniforms) {
+    photoUniforms.uSunDirW.value.copy(_sunDir);
+    photoUniforms.uAtmoTint.value.copy(_hor);
+  }
+  if (cloudMat) cloudMat.uniforms.uSunDir.value.copy(_sunDir);
+  if (atmoMat) { atmoMat.uniforms.uSunDir.value.copy(_sunDir); atmoMat.uniforms.uAtmoCol.value.copy(_hor); }
 }
 
 // ---------- camera & controls (custom, touch-first) ----------
@@ -2839,8 +2901,9 @@ function frame(now) {
   camLocal.gx = tcx; camLocal.gy = tcy;
   camLocal.elev = cl2.elev; camLocal.dayT = cl2.dayT; camLocal.warmF = cl2.warmF;
   updateSkyAndSun(now);
+  updateLadder(now, Math.min(0.1, dt / 1000));
   updateArrival(Math.min(0.1, dt / 1000));
-  maybeRefocusFlora(now);
+  if (!ladderOrbit) maybeRefocusFlora(now);
   updateLife(Math.min(0.05, dt / 1000), now);
   renderer.render(scene, camera);
   frames++;
@@ -2848,6 +2911,750 @@ function frame(now) {
   emaDt = emaDt * 0.95 + dt * 0.05;
   if (now - lastQChange > 3000 && emaDt > 27 && qLevel < QLEVELS.length - 1) { qLevel++; applyQuality(); lastQChange = now; }
   else if (now - lastQChange > 7000 && emaDt < 11.5 && qLevel > 0) { qLevel--; applyQuality(); lastQChange = now; }
+}
+
+
+// ============================================================
+// ZOOM REVEAL LADDER (Dec 23, 2026 — Bands 1 + 2, built
+// together at the user's word, from the Copilot + Claude
+// design consultations of the same day)
+// Band 1 (orbit): the planet must read instantly as a globe.
+//   An equirectangular ORBITAL SKIN is baked from the sim
+//   fields themselves — the living-lens classification of
+//   renderAlbedo, evaluated at 1024x512 — so orbit and ground
+//   can never disagree about where the deserts, ice and oceans
+//   are. A seeded 3D-domain warp (under half a cell, sampled
+//   on the sphere so it has no seam and no pole pinch) softens
+//   the 128 grid the way satellite imagery is soft. An
+//   atmosphere fresnel lives in the terrain shader plus a
+//   thin backside halo shell. Clouds are a separate shell
+//   whose density is DERIVED from moisture, nearby water and
+//   rising ground, drifting on stated latitude wind bands:
+//   an assumed wind, labelled derived wherever it surfaces,
+//   never presented as simulated weather.
+// Band 2 (descent): ONE geometry, one material. The skin
+//   cross-fades to the true terrain by the screen size of a
+//   cell (~12 CSS px per cell: full skin; ~40: none), the
+//   blend edge wandered by noise so it never reads as a
+//   dissolve, relief normals exaggerated shader-side at
+//   altitude (geometry untouched). Activity: river glints
+//   from a render-only D8 flow accumulation (glint only where
+//   water is present AND flow accumulates), forest creep as a
+//   tint over real vegetation change against a kept snapshot,
+//   the herd and the birds as single Points draws in the
+//   mid band, and a small budget of quiet markers (herd
+//   meadow, river mouth, strongest vegetation change, the
+//   dawn line) whose inspect readout shows the field values
+//   behind them, tagged simulated or derived.
+// Performance: one precomputed tiling noise texture (never
+//   multi-octave noise per fragment), bakes only on field
+//   change at a gated cadence, and at orbit the shadow map
+//   freezes and flora/grass rebuilds suspend — all invisible
+//   from up there. Reduced motion stills the cloud drift and
+//   the glint sparkle. Everything below only READS the sim
+//   fields; SIM_CORE is untouched.
+// ============================================================
+var ladderOrbit = false;        // camera in the orbital band (sph.r > 175)
+var skinWCur = 0;               // smoothed skin weight actually fed to the shader
+var skinReady = false;          // first skin bake has landed
+var reducedMotion = !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+var _sd2 = null;                // second sun temp vector (allocated in buildLadder)
+
+// ---------- precomputed tiling noise ----------
+// Periodic value noise from the sim core's seeded lattice
+// hash: tiles exactly, costs one texture fetch in shaders.
+function pNoise(x, y, per, seed) {
+  var ix = Math.floor(x), iy = Math.floor(y), fx = x - ix, fy = y - iy;
+  var sx = fx * fx * (3 - 2 * fx), sy = fy * fy * (3 - 2 * fy);
+  function h(a, b) { return latticeHash(((a % per) + per) % per, ((b % per) + per) % per, seed); }
+  var v00 = h(ix, iy), v10 = h(ix + 1, iy), v01 = h(ix, iy + 1), v11 = h(ix + 1, iy + 1);
+  return v00 + (v10 - v00) * sx + (v01 - v00) * sy + (v00 - v10 - v01 + v11) * sx * sy;
+}
+function pFbm(x, y, per, seed) {
+  return pNoise(x, y, per, seed) * 0.55 + pNoise(x * 2, y * 2, per * 2, seed + 17) * 0.28 + pNoise(x * 4, y * 4, per * 4, seed + 43) * 0.17;
+}
+function makeNoiseTexture() {
+  var S = 256, data = new Uint8Array(S * S * 4);
+  for (var y = 0; y < S; y++) for (var x = 0; x < S; x++) {
+    var p = (y * S + x) * 4, u = x / S, v = y / S;
+    data[p] = clamp(pFbm(u * 8, v * 8, 8, 1234) * 1.35 - 0.15, 0, 1) * 255;
+    data[p + 1] = clamp(pFbm(u * 13, v * 13, 13, 7331) * 1.35 - 0.15, 0, 1) * 255;
+    data[p + 2] = clamp(pNoise(u * 64, v * 64, 64, 4242) * 1.2 - 0.1, 0, 1) * 255;
+    data[p + 3] = clamp(pFbm(u * 3, v * 3, 3, 2027) * 1.3 - 0.12, 0, 1) * 255;
+  }
+  var t = new THREE.DataTexture(data, S, S);
+  t.wrapS = t.wrapT = THREE.RepeatWrapping;
+  t.minFilter = THREE.LinearMipmapLinearFilter;
+  t.magFilter = THREE.LinearFilter;
+  t.generateMipmaps = true;
+  t.needsUpdate = true;
+  return t;
+}
+// Seeded 3D value noise for the skin warp: sampled on the
+// sphere itself, so the warp has no seam and no pole pinch.
+function hash3(ix, iy, iz, seed) {
+  var h = Math.imul(ix, 374761393) ^ Math.imul(iy, 668265263) ^ Math.imul(iz, 1274126177) ^ Math.imul(seed | 0, 974634211);
+  h = Math.imul(h ^ (h >>> 13), 1103515245);
+  return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
+}
+function noise3(x, y, z, seed) {
+  var ix = Math.floor(x), iy = Math.floor(y), iz = Math.floor(z);
+  var fx = x - ix, fy = y - iy, fz = z - iz;
+  var sx = fx * fx * (3 - 2 * fx), sy = fy * fy * (3 - 2 * fy), sz = fz * fz * (3 - 2 * fz);
+  function c(a, b, d2) { return hash3(a, b, d2, seed); }
+  var v000 = c(ix, iy, iz), v100 = c(ix + 1, iy, iz), v010 = c(ix, iy + 1, iz), v110 = c(ix + 1, iy + 1, iz);
+  var v001 = c(ix, iy, iz + 1), v101 = c(ix + 1, iy, iz + 1), v011 = c(ix, iy + 1, iz + 1), v111 = c(ix + 1, iy + 1, iz + 1);
+  var x00 = v000 + (v100 - v000) * sx, x10 = v010 + (v110 - v010) * sx;
+  var x01 = v001 + (v101 - v001) * sx, x11 = v011 + (v111 - v011) * sx;
+  var y0 = x00 + (x10 - x00) * sy, y1 = x01 + (x11 - x01) * sy;
+  return y0 + (y1 - y0) * sz;
+}
+
+// ---------- field sampling helpers (x wraps, y clamps) ----------
+function sampleFieldWrap(arr, DW, DH, sx, sy) {
+  var x0 = Math.floor(sx), y0 = Math.floor(sy), fx = sx - x0, fy = sy - y0;
+  var xa = ((x0 % DW) + DW) % DW, xb = (xa + 1) % DW;
+  var ya = clamp(y0, 0, DH - 1), yb = clamp(y0 + 1, 0, DH - 1);
+  var a = arr[ya * DW + xa], b = arr[ya * DW + xb], c = arr[yb * DW + xa], d = arr[yb * DW + xb];
+  return a + (b - a) * fx + (c - a) * fy + (a - b - c + d) * fx * fy;
+}
+function upsampleWrap(src, DW, DH) {
+  var n = W.world.size;
+  var tmp = new Float32Array(DW * n), out = new Float32Array(DW * DH);
+  var rx, ry, y;
+  for (y = 0; y < n; y++) {
+    var row = y * n, trow = y * DW;
+    for (rx = 0; rx < DW; rx++) {
+      var wgt = (rx + 0.5) * n / DW - 0.5, i0 = Math.floor(wgt), f = wgt - i0;
+      var a = src[row + ((i0 % n) + n) % n], b = src[row + ((i0 + 1) % n + n) % n];
+      tmp[trow + rx] = a + (b - a) * f;
+    }
+  }
+  for (ry = 0; ry < DH; ry++) {
+    var w2 = (ry + 0.5) * n / DH - 0.5, j0 = Math.floor(w2), f2 = w2 - j0;
+    if (j0 < 0) { j0 = 0; f2 = 0; }
+    if (j0 > n - 2) { j0 = n - 2; f2 = 1; }
+    var orow = ry * DW, t0 = j0 * DW, t1 = (j0 + 1) * DW;
+    for (rx = 0; rx < DW; rx++) out[orow + rx] = tmp[t0 + rx] + (tmp[t1 + rx] - tmp[t0 + rx]) * f2;
+  }
+  return out;
+}
+
+// ---------- Band 1: the orbital skin ----------
+var SKIN_W = 1024, SKIN_H = 512;          // shipped texture size
+var BAKE_W = 512, BAKE_H = 256;           // classification is computed here, then upscaled: satellite imagery is soft anyway, and this quarters the bake cost
+var skinCanvas = null, skinCtx = null, skinBakeCanvas = null, skinBakeCtx = null;
+var skinPrevCanvas = null, skinPrevCtx = null;
+var skinTex = null, skinPrevTex = null, skinPixels = null;
+var skinFadeT = 1, skinWorld = null, skinVersion = -1, skinBakeAt = 0, skinTimer = 0;
+var skinDetail = null, skinDetailWorld = null;
+
+function buildSkinDetail() {
+  // The detail maps of renderAlbedo (macro patchiness, mid
+  // variation, grain, clumping, rock striae, crown noise) are
+  // pure functions of grid position and seed: evaluate the
+  // SAME formulas at bake resolution, plus the two warp
+  // channels from the 3D sphere noise. Edge columns are then
+  // blended toward their mean so the detail wraps the seam.
+  var DW = 256, DH = 128, n = W.world.size, seed = W.world.seed;
+  var mk = function () { return new Float32Array(DW * DH); };
+  var D = { DW: DW, DH: DH, macro: mk(), mid: mk(), grain: mk(), clump: mk(), striae: mk(), crown: mk(), warpU: mk(), warpV: mk() };
+  for (var py = 0; py < DH; py++) for (var px = 0; px < DW; px++) {
+    var p = py * DW + px, gx = (px + 0.5) / DW * n, gy = (py + 0.5) / DH * n;
+    D.macro[p] = fbm(gx * 0.10 + 31.7, gy * 0.10 + 7.9, seed + 2027, 3);
+    D.mid[p] = fbm(gx * 0.85 + 5.3, gy * 0.85 + 17.1, seed + 7331, 3);
+    D.grain[p] = fbm(gx * 2.7, gy * 2.7, seed + 4242, 3) * 0.65 + valueNoise(gx * 9.1, gy * 9.1, seed + 99) * 0.35;
+    D.clump[p] = fbm(gx * 0.55 + 13.7, gy * 0.55 + 3.1, seed + 991, 3);
+    D.striae[p] = valueNoise(gx * 2.3, gy * 0.45, seed + 733);
+    D.crown[p] = valueNoise(gx * 0.69 + (seed % 997) * 0.123, gy * 0.69, seed + 5150);
+    var lat = (0.5 - gy / n) * Math.PI, lon = gx / n * Math.PI * 2;
+    var ux = Math.cos(lat) * Math.sin(lon), uy = Math.sin(lat), uz = Math.cos(lat) * Math.cos(lon);
+    D.warpU[p] = (noise3(ux * 2.6 + 9, uy * 2.6, uz * 2.6, seed + 555) - 0.5) * 0.9; // in cells, under half a cell
+    D.warpV[p] = (noise3(ux * 2.6, uy * 2.6 + 9, uz * 2.6, seed + 777) - 0.5) * 0.9;
+  }
+  var keys = ['macro', 'mid', 'grain', 'clump', 'striae', 'crown', 'warpU', 'warpV'];
+  for (var ki = 0; ki < keys.length; ki++) {
+    var arr = D[keys[ki]];
+    for (var yy = 0; yy < DH; yy++) for (var k = 0; k < 28; k++) {
+      var f = 0.5 * (1 - k / 28), li = yy * DW + k, ri = yy * DW + (DW - 1 - k);
+      var m = (arr[li] + arr[ri]) * 0.5;
+      arr[li] = arr[li] * (1 - f) + m * f;
+      arr[ri] = arr[ri] * (1 - f) + m * f;
+    }
+    for (var y2 = 0; y2 < DH; y2++) { // the wrap neighbours themselves share one value
+      var e0 = y2 * DW, e1 = y2 * DW + DW - 1, em = (arr[e0] + arr[e1]) * 0.5;
+      arr[e0] = em; arr[e1] = em;
+    }
+  }
+  skinDetail = D;
+  skinDetailWorld = W.world;
+}
+
+function bakeSkin() {
+  var w = W.world, n = w.size;
+  if (!w) return;
+  if (!skinCanvas) {
+    skinCanvas = document.createElement('canvas'); skinCanvas.width = SKIN_W; skinCanvas.height = SKIN_H;
+    skinCtx = skinCanvas.getContext('2d');
+    skinBakeCanvas = document.createElement('canvas'); skinBakeCanvas.width = BAKE_W; skinBakeCanvas.height = BAKE_H;
+    skinBakeCtx = skinBakeCanvas.getContext('2d');
+    skinPrevCanvas = document.createElement('canvas'); skinPrevCanvas.width = SKIN_W; skinPrevCanvas.height = SKIN_H;
+    skinPrevCtx = skinPrevCanvas.getContext('2d');
+    skinTex = new THREE.CanvasTexture(skinCanvas);
+    skinTex.colorSpace = THREE.SRGBColorSpace; skinTex.wrapS = THREE.RepeatWrapping; skinTex.anisotropy = 4;
+    skinPrevTex = new THREE.CanvasTexture(skinPrevCanvas);
+    skinPrevTex.colorSpace = THREE.SRGBColorSpace; skinPrevTex.wrapS = THREE.RepeatWrapping;
+    if (photoUniforms) { photoUniforms.uSkin.value = skinTex; photoUniforms.uSkinPrev.value = skinPrevTex; }
+  } else {
+    // Freeze the outgoing skin so the shader can cross-fade to
+    // the new bake instead of popping (rebakes ride along with
+    // world changes the user is already watching happen).
+    skinPrevCtx.drawImage(skinCanvas, 0, 0);
+    skinPrevTex.needsUpdate = true;
+    skinFadeT = 0;
+  }
+  if (skinDetailWorld !== w) buildSkinDetail();
+  var D = skinDetail;
+  var grassArr = new Float32Array(n * n), treeArr = new Float32Array(n * n);
+  for (var i0 = 0; i0 < n * n; i0++) {
+    grassArr[i0] = w.vegType[i0] === 1 ? w.vegetation[i0] : 0;
+    treeArr[i0] = w.vegType[i0] === 2 ? w.vegetation[i0] : 0;
+  }
+  var fe = upsampleWrap(w.elevation, BAKE_W, BAKE_H), fw = upsampleWrap(w.waterDepth, BAKE_W, BAKE_H);
+  var fm = upsampleWrap(w.moisture, BAKE_W, BAKE_H), fs = upsampleWrap(w.snowIce, BAKE_W, BAKE_H);
+  var ft = upsampleWrap(w.temperature, BAKE_W, BAKE_H), fg = upsampleWrap(grassArr, BAKE_W, BAKE_H), ftr = upsampleWrap(treeArr, BAKE_W, BAKE_H);
+  var img = skinBakeCtx.createImageData(BAKE_W, BAKE_H), d = img.data;
+  var pxPerCellX = BAKE_W / n, pxPerCellY = BAKE_H / n;
+  for (var py = 0; py < BAKE_H; py++) for (var px = 0; px < BAKE_W; px++) {
+    var dSX = px * (D.DW / BAKE_W), dSY = py * (D.DH / BAKE_H);
+    var wU = sampleFieldWrap(D.warpU, D.DW, D.DH, dSX, dSY), wV = sampleFieldWrap(D.warpV, D.DW, D.DH, dSX, dSY);
+    var sx = px + wU * pxPerCellX, sy = py + wV * pxPerCellY;
+    var e = sampleFieldWrap(fe, BAKE_W, BAKE_H, sx, sy), wd = sampleFieldWrap(fw, BAKE_W, BAKE_H, sx, sy);
+    var mo = sampleFieldWrap(fm, BAKE_W, BAKE_H, sx, sy), sn = sampleFieldWrap(fs, BAKE_W, BAKE_H, sx, sy);
+    var tp = sampleFieldWrap(ft, BAKE_W, BAKE_H, sx, sy), ga = sampleFieldWrap(fg, BAKE_W, BAKE_H, sx, sy), ta = sampleFieldWrap(ftr, BAKE_W, BAKE_H, sx, sy);
+    var grain = sampleFieldWrap(D.grain, D.DW, D.DH, dSX, dSY), clump = sampleFieldWrap(D.clump, D.DW, D.DH, dSX, dSY);
+    var macro = sampleFieldWrap(D.macro, D.DW, D.DH, dSX, dSY), mid = sampleFieldWrap(D.mid, D.DW, D.DH, dSX, dSY);
+    var striae = sampleFieldWrap(D.striae, D.DW, D.DH, dSX, dSY), crownN = sampleFieldWrap(D.crown, D.DW, D.DH, dSX, dSY);
+    var exl = sampleFieldWrap(fe, BAKE_W, BAKE_H, sx - 1, sy), exr = sampleFieldWrap(fe, BAKE_W, BAKE_H, sx + 1, sy);
+    var eyu = sampleFieldWrap(fe, BAKE_W, BAKE_H, sx, sy - 1), eyd = sampleFieldWrap(fe, BAKE_W, BAKE_H, sx, sy + 1);
+    var gX = (exr - exl) * (pxPerCellX * 0.5), gY = (eyd - eyu) * (pxPerCellY * 0.5);
+    var slope = Math.sqrt(gX * gX + gY * gY);
+    var avgN = (sampleFieldWrap(fe, BAKE_W, BAKE_H, sx - 3, sy) + sampleFieldWrap(fe, BAKE_W, BAKE_H, sx + 3, sy) +
+                sampleFieldWrap(fe, BAKE_W, BAKE_H, sx, sy - 3) + sampleFieldWrap(fe, BAKE_W, BAKE_H, sx, sy + 3)) * 0.25;
+    var ao = clamp(1 - Math.max(0, avgN - e) * 0.016, 0.70, 1);
+    ao *= 1 - 0.16 * clamp(ta, 0, 1);
+    var crown = clamp((crownN - 0.40) * 2.4, 0, 1) * (0.45 + 0.55 * clamp(clump * 1.4, 0, 1));
+    // --- the living-lens classification, verbatim from
+    // renderAlbedo: the orbital palette IS the ground palette,
+    // evaluated at orbital resolution ---
+    var r, g, b;
+    var patch = 0.80 + macro * 0.40;
+    r = lerp(172, 100, mo * 0.85) * patch; g = lerp(140, 78, mo * 0.85) * patch; b = lerp(94, 56, mo * 0.85) * patch;
+    var gtex = 0.90 + grain * 0.20 + mid * 0.08;
+    r *= gtex; g *= gtex; b *= gtex;
+    if (e >= -0.6) {
+      var sandF = clamp(sstep(2.6, 0.3, e) * (0.55 + mid * 0.6), 0, 1);
+      var wetSand = sstep(0.9, 0.1, e);
+      var sgr = 0.92 + grain * 0.16;
+      r = lerp(r, lerp(216, 164, wetSand) * sgr, sandF * 0.85);
+      g = lerp(g, lerp(196, 144, wetSand) * sgr, sandF * 0.85);
+      b = lerp(b, lerp(148, 106, wetSand) * sgr, sandF * 0.85);
+    } else { r *= 0.72; g *= 0.74; b *= 0.78; }
+    var screeF = sstep(0.22, 0.45, slope) * (1 - sstep(0.55, 1.05, slope)) * sstep(-0.5, 1.5, e);
+    if (screeF > 0.01) {
+      var sc = 0.84 + grain * 0.32;
+      r = lerp(r, 148 * sc, screeF * 0.55); g = lerp(g, 138 * sc, screeF * 0.55); b = lerp(b, 124 * sc, screeF * 0.55);
+    }
+    var rockF = clamp((sstep(0.5, 1.2, slope) * 0.9 + sstep(24, 42, e) * 0.55) * (0.75 + mid * 0.45), 0, 1);
+    if (rockF > 0.01) {
+      var st = 0.76 + striae * 0.48;
+      var hi = sstep(10, 45, e);
+      r = lerp(r, lerp(116, 152, hi) * st, rockF);
+      g = lerp(g, lerp(108, 146, hi) * st, rockF);
+      b = lerp(b, lerp(100, 140, hi) * st, rockF);
+    }
+    if (ga > 0.02) {
+      var gcov = clamp(ga * (0.72 + macro * 0.56) * 1.35, 0, 1);
+      if (gcov > 0.01) {
+        var gr = lerp(198, 72, mo), gg = lerp(172, 130, mo), gb = lerp(102, 50, mo);
+        var bareF = sstep(0.58, 0.28, clump) * sstep(0.5, 0.22, mo);
+        gr = lerp(gr, r, bareF * 0.75); gg = lerp(gg, g, bareF * 0.75); gb = lerp(gb, b, bareF * 0.75);
+        var gp = 0.86 + mid * 0.26 + grain * 0.10;
+        r = lerp(r, gr * gp, gcov); g = lerp(g, gg * gp, gcov); b = lerp(b, gb * gp, gcov);
+      }
+    }
+    if (ta > 0.02) {
+      var tcov = clamp(ta * (0.74 + macro * 0.52) * 1.3, 0, 1);
+      if (tcov > 0.01) {
+        var fl = 0.82 + mid * 0.36, tfloor = clamp(ta * 0.95, 0, 1);
+        r = lerp(r, 72 * fl, tfloor); g = lerp(g, 58 * fl, tfloor); b = lerp(b, 42 * fl, tfloor);
+        var cw = crown;
+        var cr = lerp(22, 68, cw), cg = lerp(52, 112, cw), cb = lerp(24, 48, cw);
+        var dryF = (1 - mo) * 0.45;
+        cr = lerp(cr, 92, dryF * cw); cg = lerp(cg, 98, dryF * cw); cb = lerp(cb, 44, dryF * 0.4);
+        var cp = 0.90 + grain * 0.20;
+        r = lerp(r, cr * cp, tcov); g = lerp(g, cg * cp, tcov); b = lerp(b, cb * cp, tcov);
+      }
+    }
+    if (e >= 0 && wd <= 0.02) {
+      var wetBand = sstep(1.1, 0.12, e) * (0.4 + mid * 0.3);
+      r *= (1 - 0.30 * wetBand); g *= (1 - 0.28 * wetBand); b *= (1 - 0.20 * wetBand);
+    }
+    var snF = clamp(sn * 1.5 + (tp < -3 ? sstep(-3, -10, tp) * 0.65 : 0), 0, 1);
+    snF *= (0.62 + mid * 0.62) * (1 - sstep(0.7, 1.6, slope) * 0.72);
+    if (snF > 0.02) {
+      var snl = 0.84 + grain * 0.16;
+      r = lerp(r, 240 * snl, snF); g = lerp(g, 244 * snl, snF); b = lerp(b, 250 * snl, snF);
+    }
+    var ww = sstep(0.02, 0.30, wd);
+    if (ww > 0.003) {
+      var dn = clamp(wd / 8, 0, 1);
+      var wr, wg, wb;
+      if (dn < 0.3) { var w1 = dn / 0.3; wr = lerp(118, 54, w1); wg = lerp(152, 100, w1); wb = lerp(150, 112, w1); }
+      else { var w2 = clamp((dn - 0.3) / 0.7, 0, 1); wr = lerp(54, 18, w2); wg = lerp(100, 50, w2); wb = lerp(112, 72, w2); }
+      if (wd < 0.6) {
+        var thru = (0.6 - wd) / 0.6 * 0.35;
+        wr = lerp(wr, r, thru); wg = lerp(wg, g, thru); wb = lerp(wb, b, thru);
+      }
+      r = lerp(r, wr, ww); g = lerp(g, wg, ww); b = lerp(b, wb, ww);
+      var foam = sstep(0.34, 0.05, wd) * sstep(0.58, 0.85, grain);
+      if (foam > 0.01) { r = lerp(r, 236, foam * 0.5); g = lerp(g, 243, foam * 0.5); b = lerp(b, 240, foam * 0.5); }
+    }
+    var q = (py * BAKE_W + px) * 4;
+    d[q] = r * ao; d[q + 1] = g * ao; d[q + 2] = b * ao; d[q + 3] = 255;
+  }
+  skinBakeCtx.putImageData(img, 0, 0);
+  skinCtx.imageSmoothingEnabled = true;
+  skinCtx.drawImage(skinBakeCanvas, 0, 0, SKIN_W, SKIN_H);
+  skinTex.needsUpdate = true;
+  if (!skinReady) { // first bake: prev IS current, so the fade is an identity
+    skinPrevCtx.drawImage(skinCanvas, 0, 0);
+    skinPrevTex.needsUpdate = true;
+    skinFadeT = 1;
+  }
+  skinPixels = skinCtx.getImageData(0, 0, SKIN_W, SKIN_H).data;
+  skinWorld = w; skinVersion = W.worldVersion; skinBakeAt = performance.now();
+  skinReady = true;
+}
+function queueSkinBake() {
+  if (skinTimer) return;
+  if (skinWorld === W.world && skinVersion === W.worldVersion) return;
+  skinTimer = setTimeout(function () {
+    skinTimer = 0;
+    if (skinWorld === W.world && skinVersion === W.worldVersion) return;
+    if (performance.now() - skinBakeAt < 1100) { queueSkinBake(); return; }
+    bakeSkin();
+  }, 90);
+}
+
+// ---------- Band 2: D8 flow accumulation (render-only) ----------
+var flowAcc = null, flowParent = null, flowData = null, flowTex = null;
+var flowMaxCell = null, flowWetMaxCell = null;
+var vegPrevData = null, vegPrevTex = null, vegPrevAt = 0, vegPrevWorldRef = null, vegChangeMax = null;
+function computeFlowAccum(elevArr, wdArr, n) {
+  // Classic D8: every cell hands its accumulated flow to its
+  // lowest of 8 neighbours (surface = elevation + water depth).
+  // x does NOT wrap: the sim does not wrap, so neither does its
+  // derived drainage. Pure function of its arguments.
+  var surf = new Float32Array(n * n);
+  var i, x, y;
+  for (i = 0; i < n * n; i++) surf[i] = elevArr[i] + wdArr[i];
+  var order = new Int32Array(n * n);
+  for (i = 0; i < n * n; i++) order[i] = i;
+  var ord = Array.prototype.slice.call(order);
+  ord.sort(function (a, b) { return surf[b] - surf[a]; });
+  var acc = new Float32Array(n * n), parent = new Int32Array(n * n);
+  for (i = 0; i < n * n; i++) { acc[i] = 1; parent[i] = -1; }
+  for (var oi = 0; oi < ord.length; oi++) {
+    var ci = ord[oi], cx = ci % n, cy = (ci / n) | 0, best = -1, bestS = surf[ci];
+    for (var dy = -1; dy <= 1; dy++) for (var dx = -1; dx <= 1; dx++) {
+      if (!dx && !dy) continue;
+      var nx = cx + dx, ny = cy + dy;
+      if (nx < 0 || ny < 0 || nx >= n || ny >= n) continue;
+      var ni = ny * n + nx;
+      if (surf[ni] < bestS) { bestS = surf[ni]; best = ni; }
+    }
+    if (best >= 0) { acc[best] += acc[ci]; parent[ci] = best; }
+  }
+  return { acc: acc, parent: parent };
+}
+function computeFlow() {
+  var w = W.world;
+  if (!w) return;
+  var n = w.size;
+  var elevArr = new Float32Array(n * n);
+  for (var y = 0; y < n; y++) for (var x = 0; x < n; x++) elevArr[y * n + x] = elevCell(x, y);
+  var res = computeFlowAccum(elevArr, w.waterDepth, n);
+  flowAcc = res.acc; flowParent = res.parent;
+  var maxA = 0, maxI = -1, wetI = -1, wetA = 0;
+  for (var i = 0; i < n * n; i++) {
+    if (flowAcc[i] > maxA) { maxA = flowAcc[i]; maxI = i; }
+    if (w.waterDepth[i] > 0.05 && flowAcc[i] > wetA) { wetA = flowAcc[i]; wetI = i; }
+  }
+  flowMaxCell = maxI >= 0 ? { x: maxI % n, y: (maxI / n) | 0, acc: maxA } : null;
+  flowWetMaxCell = wetI >= 0 ? { x: wetI % n, y: (wetI / n) | 0, acc: wetA } : null;
+  if (!flowData) flowData = new Uint8Array(n * n * 4);
+  var logMax = Math.log(1 + Math.max(maxA, 1));
+  for (var cy = 0; cy < n; cy++) for (var cx = 0; cx < n; cx++) {
+    var ci = cy * n + cx;
+    var dq = ((n - 1 - cy) * n + cx) * 4; // rows flipped: DataTexture t=0 is data row 0, vMapUv t=1 is grid row 0
+    flowData[dq] = Math.pow(Math.log(1 + flowAcc[ci]) / logMax, 0.6) * 255;
+    flowData[dq + 1] = (w.vegType[ci] === 2 ? w.vegetation[ci] : w.vegetation[ci] * 0.35) * 255;
+    flowData[dq + 2] = w.moisture[ci] * 255;
+    flowData[dq + 3] = 255;
+  }
+  if (!flowTex) {
+    flowTex = new THREE.DataTexture(flowData, n, n);
+    flowTex.minFilter = THREE.LinearFilter; flowTex.magFilter = THREE.LinearFilter;
+    if (photoUniforms) photoUniforms.uFlowTex.value = flowTex;
+  }
+  flowTex.needsUpdate = true;
+  // Forest creep bookkeeping: the strongest real change against
+  // the kept snapshot, and a first snapshot for a new world.
+  vegChangeMax = null;
+  if (vegPrevData && vegPrevWorldRef === w) {
+    var bestD = 0, bestP = -1;
+    for (var p = 0; p < n * n; p++) {
+      var dd = Math.abs(flowData[p * 4 + 1] - vegPrevData[p * 4 + 1]) / 255;
+      if (dd > bestD) { bestD = dd; bestP = p; }
+    }
+    if (bestP >= 0 && bestD > 0.02) {
+      var bx = bestP % n, byData = (bestP / n) | 0;
+      vegChangeMax = { x: bx, y: n - 1 - byData, delta: (flowData[bestP * 4 + 1] - vegPrevData[bestP * 4 + 1]) / 255,
+                       from: vegPrevData[bestP * 4 + 1] / 255, to: flowData[bestP * 4 + 1] / 255 };
+    }
+  } else {
+    snapshotVeg();
+  }
+  computeMarkers();
+}
+function snapshotVeg() {
+  if (!flowData || !W.world) return;
+  var n = W.world.size;
+  if (!vegPrevData) vegPrevData = new Uint8Array(n * n * 4);
+  for (var i = 0; i < n * n; i++) {
+    vegPrevData[i * 4] = 0; vegPrevData[i * 4 + 1] = flowData[i * 4 + 1]; vegPrevData[i * 4 + 2] = 0; vegPrevData[i * 4 + 3] = 255;
+  }
+  if (!vegPrevTex) {
+    vegPrevTex = new THREE.DataTexture(vegPrevData, n, n);
+    vegPrevTex.minFilter = THREE.LinearFilter; vegPrevTex.magFilter = THREE.LinearFilter;
+    if (photoUniforms) photoUniforms.uVegPrevTex.value = vegPrevTex;
+  }
+  vegPrevTex.needsUpdate = true;
+  vegPrevAt = performance.now();
+  vegPrevWorldRef = W.world;
+}
+
+// ---------- Band 1: clouds (derived, labelled derived) ----------
+var CLOUD_W = 256, CLOUD_H = 128;
+var cloudData = null, cloudTex = null, cloudMat = null, cloudMesh = null;
+var cloudWorld = null, cloudVersion = -1, cloudBakeAt = 0, cloudTimer = 0;
+function bakeClouds() {
+  var w = W.world, n = w.size;
+  if (!w) return;
+  // Water proximity and slope at cell resolution first.
+  var wet = new Float32Array(n * n), i, x, y;
+  for (i = 0; i < n * n; i++) wet[i] = w.waterDepth[i] > 0.05 ? 1 : 0;
+  var blur = new Float32Array(n * n), blur2 = new Float32Array(n * n);
+  for (y = 0; y < n; y++) for (x = 0; x < n; x++) {
+    var s = 0, c = 0;
+    for (var dy = -3; dy <= 3; dy++) { var yy = clamp(y + dy, 0, n - 1); s += wet[yy * n + x]; c++; }
+    blur[y * n + x] = s / c;
+  }
+  for (y = 0; y < n; y++) for (x = 0; x < n; x++) {
+    var s2 = 0, c2 = 0;
+    for (var dx = -3; dx <= 3; dx++) { var xx = ((x + dx) % n + n) % n; s2 += blur[y * n + xx]; c2++; }
+    blur2[y * n + x] = s2 / c2;
+  }
+  var slopeArr = new Float32Array(n * n);
+  for (y = 1; y < n - 1; y++) for (x = 0; x < n; x++) {
+    var xl = (x - 1 + n) % n, xr = (x + 1) % n;
+    var gx2 = elevCell(xr, y) - elevCell(xl, y), gy2 = elevCell(x, y + 1) - elevCell(x, y - 1);
+    slopeArr[y * n + x] = clamp(Math.sqrt(gx2 * gx2 + gy2 * gy2) / 1.6, 0, 1);
+  }
+  if (!cloudData) {
+    cloudData = new Uint8Array(CLOUD_W * CLOUD_H * 4);
+    cloudTex = new THREE.DataTexture(cloudData, CLOUD_W, CLOUD_H);
+    cloudTex.minFilter = THREE.LinearMipmapLinearFilter; cloudTex.magFilter = THREE.LinearFilter;
+    cloudTex.wrapS = THREE.RepeatWrapping; cloudTex.generateMipmaps = true;
+    if (cloudMat) cloudMat.uniforms.uCloudTex.value = cloudTex;
+  }
+  for (var ty = 0; ty < CLOUD_H; ty++) for (var tx = 0; tx < CLOUD_W; tx++) {
+    var gx = (tx + 0.5) / CLOUD_W * n, gy = (ty + 0.5) / CLOUD_H * n;
+    var mo = sampleFieldWrap(w.moisture, n, n, gx - 0.5, gy - 0.5);
+    var wn = sampleFieldWrap(blur2, n, n, gx - 0.5, gy - 0.5);
+    var sl = sampleFieldWrap(slopeArr, n, n, gx - 0.5, gy - 0.5);
+    var dens = clamp(0.62 * mo + 0.38 * wn + 0.30 * sl - 0.34, 0, 1);
+    var shape = 0.35 + pFbm(tx / CLOUD_W * 28, ty / CLOUD_H * 14, 28, w.seed + 3141) * 0.85 + pNoise(tx / CLOUD_W * 56, ty / CLOUD_H * 28, 56, w.seed + 2718) * 0.30;
+    var dv = clamp(dens * shape, 0, 1);
+    var q = (ty * CLOUD_W + tx) * 4;
+    cloudData[q] = dv * 255; cloudData[q + 1] = dv * 255; cloudData[q + 2] = dv * 255; cloudData[q + 3] = 255;
+  }
+  cloudTex.needsUpdate = true;
+  cloudWorld = w; cloudVersion = W.worldVersion; cloudBakeAt = performance.now();
+}
+function queueCloudBake() {
+  if (cloudTimer) return;
+  if (cloudWorld === W.world && cloudVersion === W.worldVersion) return;
+  if (performance.now() - cloudBakeAt < 800 && cloudWorld === W.world) return;
+  cloudTimer = setTimeout(function () { cloudTimer = 0; bakeClouds(); }, 120);
+}
+
+// ---------- Band 1: atmosphere halo shell ----------
+var atmoMat = null, atmoMesh = null;
+
+// ---------- Band 2: mid-band points (herd cluster, bird specks) ----------
+var herdPts = null, birdPts = null, birdPtsPos = null;
+function buildPoints() {
+  var hg = new THREE.BufferGeometry();
+  hg.setAttribute('position', new THREE.BufferAttribute(new Float32Array(3), 3));
+  herdPts = new THREE.Points(hg, new THREE.PointsMaterial({ color: 0xffd9a0, size: 10, sizeAttenuation: false, transparent: true, opacity: 0, depthWrite: false }));
+  herdPts.frustumCulled = false;
+  scene.add(herdPts);
+  birdPtsPos = new Float32Array(birds.length * 3);
+  var bg = new THREE.BufferGeometry();
+  bg.setAttribute('position', new THREE.BufferAttribute(birdPtsPos, 3));
+  birdPts = new THREE.Points(bg, new THREE.PointsMaterial({ color: 0x14181c, size: 3.5, sizeAttenuation: false, transparent: true, opacity: 0, depthWrite: false }));
+  birdPts.frustumCulled = false;
+  scene.add(birdPts);
+}
+var _pv = null;
+function updatePoints(midF) {
+  if (!herdPts || !_pv) return;
+  var n = W.world.size;
+  if (herd.home && herd.animals.length) {
+    var ax = 0, az = 0;
+    for (var k = 0; k < herd.animals.length; k++) { ax += herd.animals[k].x; az += herd.animals[k].z; }
+    ax = ax / herd.animals.length + n / 2; az = az / herd.animals.length + n / 2;
+    surfPos(ax, az, elevAt(ax, az) + 2.5, _pv);
+    var hp = herdPts.geometry.attributes.position;
+    hp.setXYZ(0, _pv.x, _pv.y, _pv.z); hp.needsUpdate = true;
+    herdPts.material.opacity = 0.9 * midF;
+  } else herdPts.material.opacity = 0;
+  var bp = birdPts.geometry.attributes.position;
+  for (var b = 0; b < birds.length; b++) bp.setXYZ(b, birds[b].g.position.x, birds[b].g.position.y, birds[b].g.position.z);
+  bp.needsUpdate = true;
+  birdPts.material.opacity = (birdGroup && birdGroup.visible) ? 0.85 * midF : 0;
+}
+
+// ---------- Band 2: quiet markers ----------
+var markerData = [], markerPool = [];
+function pct(v) { return Math.round(v * 100) + '%'; }
+function computeMarkers() {
+  var w = W.world;
+  if (!w) { markerData = []; return; }
+  var n = w.size, out = [];
+  if (herd.home) {
+    var hi = herd.home.y * n + herd.home.x;
+    out.push({ id: 'herd', gx: herd.home.x, gy: herd.home.y, title: 'The herd meadow', tag: 'simulated',
+      lines: ['Grass cover ' + pct(w.vegetation[hi]) + ', moisture ' + pct(w.moisture[hi]) + ', elevation ' + w.elevation[hi].toFixed(1) + ' m.',
+              'The herd is here now, ' + herd.state + '. Readout: simulated fields.'] });
+  }
+  if (flowWetMaxCell) {
+    var ri = flowWetMaxCell.y * n + flowWetMaxCell.x;
+    out.push({ id: 'river', gx: flowWetMaxCell.x, gy: flowWetMaxCell.y, title: 'River mouth', tag: 'derived',
+      lines: ['Flow accumulation ' + Math.round(flowWetMaxCell.acc) + ' cells drain through this point, water depth ' + w.waterDepth[ri].toFixed(1) + ' m, elevation ' + w.elevation[ri].toFixed(1) + ' m.',
+              'Readout: derived at render time (D8 flow over the sim fields). The sim has no river network of its own.'] });
+  }
+  if (vegChangeMax && Math.abs(vegChangeMax.delta) > 0.15) {
+    var vc = vegChangeMax;
+    out.push({ id: 'change', gx: vc.x, gy: vc.y, title: vc.delta > 0 ? 'New growth' : 'Vegetation lost', tag: 'simulated',
+      lines: ['Vegetation ' + pct(vc.from) + ' to ' + pct(vc.to) + ' since the last snapshot.',
+              'Readout: simulated fields, compared against a kept snapshot.'] });
+  }
+  out.push({ id: 'dawn', gx: 0, gy: n / 2, title: 'The dawn line', tag: 'derived', dynamic: true,
+    linesFn: function () {
+      var gx = dawnGx();
+      return ['Local hour at this longitude: about ' + localHourAt(gx).toFixed(1) + ', the sun crossing the horizon, rising.',
+              'Readout: derived. Pure geometry from the sun vector and the sphere.'];
+    },
+    lines: ['The sun crossing the horizon, rising.', 'Readout: derived. Pure geometry from the sun vector and the sphere.'] });
+  markerData = out;
+}
+function dawnGx() {
+  var n = W.world.size;
+  if (!_sd2) return 0;
+  sunDirAt(W.continuousHour(), _sdTmp);
+  var lonA = Math.atan2(-_sdTmp.z, _sdTmp.x); if (lonA < 0) lonA += Math.PI * 2;
+  var gxA = lonA / (Math.PI * 2) * n, gxB = (gxA + n / 2) % n;
+  function deriv(gx) {
+    frameAt(gx, n / 2, _fr2);
+    sunDirAt(W.continuousHour() + 0.4, _sd2);
+    var e2 = _fr2.U.x * _sd2.x + _fr2.U.y * _sd2.y + _fr2.U.z * _sd2.z;
+    sunDirAt(W.continuousHour(), _sd2);
+    var e1 = _fr2.U.x * _sd2.x + _fr2.U.y * _sd2.y + _fr2.U.z * _sd2.z;
+    return e2 - e1;
+  }
+  return deriv(gxA) > deriv(gxB) ? gxA : gxB;
+}
+function ensureMarkerPool() {
+  var layer = document.getElementById('markers3d');
+  if (!layer) return;
+  for (var k = 0; k < 5; k++) {
+    var btn = document.createElement('button');
+    btn.className = 'mk3'; btn.type = 'button';
+    btn.innerHTML = '<span class="dot"></span><span class="mkLabel"></span>';
+    btn.style.display = 'none';
+    (function (idx) {
+      btn.addEventListener('click', function () {
+        var m = markerData[idx];
+        if (!m || !W.showInspectHtml) return;
+        var lines = m.linesFn ? m.linesFn() : m.lines;
+        W.showInspectHtml('<b>' + m.title + '</b> · ' + (m.tag === 'derived' ? 'derived' : 'simulated') + '<br>' + lines.join('<br>'));
+      });
+    })(k);
+    layer.appendChild(btn);
+    markerPool.push(btn);
+  }
+}
+var _mv = null;
+function updateMarkers() {
+  if (!markerPool.length || !_mv) return;
+  var fade = clamp((sph.r - 40) / 20, 0, 1); // gone at ground level: the place itself is the readout there
+  var cw = renderer.domElement.clientWidth || window.innerWidth;
+  var chh = renderer.domElement.clientHeight || window.innerHeight;
+  var camLen = camera.position.length() || 1;
+  for (var k = 0; k < markerPool.length; k++) {
+    var el = markerPool[k], m = markerData[k];
+    if (!m || fade <= 0.01) { el.style.display = 'none'; continue; }
+    var gx = m.dynamic ? dawnGx() : m.gx, gy = m.gy;
+    surfPos(gx, gy, groundAt(gx, gy) + 2.2, _mv);
+    var plen = _mv.length() || 1;
+    var facing = (_mv.x * camera.position.x + _mv.y * camera.position.y + _mv.z * camera.position.z) / (plen * camLen);
+    if (facing < plen / camLen - 0.03) { el.style.display = 'none'; continue; }
+    _mv.project(camera);
+    if (_mv.z > 1) { el.style.display = 'none'; continue; }
+    el.style.display = 'flex';
+    el.style.opacity = fade.toFixed(2);
+    el.style.transform = 'translate(-50%,-150%) translate(' + ((_mv.x * 0.5 + 0.5) * cw).toFixed(1) + 'px,' + ((-_mv.y * 0.5 + 0.5) * chh).toFixed(1) + 'px)';
+    el.className = 'mk3' + (m.tag === 'derived' ? ' derived' : '');
+    el.querySelector('.mkLabel').textContent = m.title;
+  }
+}
+
+// ---------- ladder construction (called from init) ----------
+function buildLadder() {
+  ladderU.uReducedW.value = reducedMotion ? 1 : 0;
+  if (photoUniforms) photoUniforms.uNoise.value = makeNoiseTexture();
+  _sd2 = new THREE.Vector3();
+  _pv = new THREE.Vector3();
+  _mv = new THREE.Vector3();
+  atmoMat = new THREE.ShaderMaterial({
+    side: THREE.BackSide, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, fog: false,
+    uniforms: { uSunDir: { value: new THREE.Vector3(0, 1, 0) }, uAtmoCol: { value: new THREE.Color(0.45, 0.62, 0.85) }, uAmt: { value: 0 } },
+    vertexShader: 'varying vec3 vWp; void main(){ vWp = (modelMatrix * vec4(position, 1.0)).xyz; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }',
+    fragmentShader: [
+      'varying vec3 vWp; uniform vec3 uSunDir; uniform vec3 uAtmoCol; uniform float uAmt;',
+      'void main(){',
+      '  vec3 N = normalize(vWp);',
+      '  vec3 V = normalize(cameraPosition - vWp);',
+      '  float rim = pow(1.0 - abs(dot(V, N)), 3.0);',
+      '  float sf = clamp(dot(N, uSunDir) * 0.5 + 0.5, 0.0, 1.0);',
+      '  vec3 col = uAtmoCol * (0.22 + 0.78 * sf);',
+      '  gl_FragColor = vec4(col * rim * uAmt, 1.0);',
+      '}'
+    ].join('\n')
+  });
+  atmoMesh = new THREE.Mesh(new THREE.SphereGeometry(PR * 1.18, 48, 32), atmoMat);
+  atmoMesh.frustumCulled = false; atmoMesh.renderOrder = 11;
+  scene.add(atmoMesh);
+  cloudMat = new THREE.ShaderMaterial({
+    transparent: true, depthWrite: false, fog: false,
+    uniforms: { uCloudTex: { value: null }, uTime: { value: 0 }, uOpacity: { value: 0 }, uSunDir: { value: new THREE.Vector3(0, 1, 0) }, uDrift: { value: reducedMotion ? 0 : 1 } },
+    vertexShader: 'varying vec2 vUv; varying vec3 vWp; void main(){ vUv = uv; vWp = (modelMatrix * vec4(position, 1.0)).xyz; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }',
+    fragmentShader: [
+      'varying vec2 vUv; varying vec3 vWp;',
+      'uniform sampler2D uCloudTex; uniform float uTime; uniform float uOpacity; uniform vec3 uSunDir; uniform float uDrift;',
+      'void main(){',
+      '  vec3 N = normalize(vWp);',
+      '  float lat = asin(clamp(N.y, -1.0, 1.0));',
+      '  float band = cos(lat * 3.0);', // stated latitude wind bands: alternating drift, an assumed wind (derived, not simulated)
+      '  vec2 cuv = vec2(fract(vUv.x + uTime * 0.0022 * band * uDrift), 1.0 - vUv.y);',
+      '  float d1 = texture2D(uCloudTex, cuv).r;',
+      '  float d2 = texture2D(uCloudTex, vec2(fract(cuv.x * 2.0 + uTime * 0.0011 * uDrift), cuv.y)).r;',
+      '  float dens = clamp(d1 * 0.75 + d2 * 0.45 - 0.18, 0.0, 1.0);',
+      '  float a = smoothstep(0.30, 0.72, dens) * uOpacity;',
+      '  if (a < 0.004) discard;',
+      '  float sd = dot(N, uSunDir);',
+      '  float dayF = clamp(sd * 2.4 + 0.55, 0.0, 1.0);',
+      '  float warm = clamp(1.0 - abs(sd) * 3.0, 0.0, 1.0) * dayF;',
+      '  vec3 col = mix(vec3(0.05, 0.07, 0.11), vec3(1.02, 1.0, 0.98), dayF);',
+      '  col = mix(col, vec3(1.0, 0.62, 0.38), warm * 0.45);',
+      '  gl_FragColor = vec4(col, a * (0.22 + 0.78 * dayF));',
+      '}'
+    ].join('\n')
+  });
+  cloudMesh = new THREE.Mesh(new THREE.SphereGeometry(PR + 2.6, 48, 32), cloudMat);
+  cloudMesh.frustumCulled = false; cloudMesh.renderOrder = 10;
+  scene.add(cloudMesh);
+  buildPoints();
+  ensureMarkerPool();
+}
+
+// ---------- per-frame ladder drive ----------
+var lastSkinCheck = 0, lastCloudCheck = 0;
+function updateLadder(now, dtSec) {
+  // Orbital band transitions: freeze the shadow map (fade by
+  // freezing, never by toggling castShadow, which recompiles)
+  // and suspend flora rebuilds; leaving the band runs one full
+  // rebuild so the deferred flora lands before it is visible.
+  var orb = sph.r > 175;
+  if (orb !== ladderOrbit) {
+    ladderOrbit = orb;
+    if (renderer) {
+      renderer.shadowMap.autoUpdate = !orb;
+      if (!orb) renderer.shadowMap.needsUpdate = true;
+    }
+    if (!orb) fullRebuild(now);
+  }
+  // The cross-fade weight, from the screen size of a cell:
+  // full skin near 12 CSS px per cell, none by 40.
+  var dist = camera.position.distanceTo(_camT);
+  var chh = renderer.domElement.clientHeight || window.innerHeight;
+  var pxPerCell = (2 * Math.PI * PR / W.world.size) / Math.max(dist, 1) * (chh / (2 * Math.tan(27.5 * Math.PI / 180)));
+  var target = (1 - sstep(12, 40, pxPerCell)) * (skinReady ? 1 : 0);
+  skinWCur += (target - skinWCur) * 0.18;
+  if (Math.abs(target - skinWCur) < 0.002) skinWCur = target;
+  if (skinFadeT < 1) skinFadeT = Math.min(1, skinFadeT + 0.05);
+  if (photoUniforms) {
+    photoUniforms.uSkinW.value = skinWCur;
+    photoUniforms.uSkinFade.value = skinFadeT;
+    photoUniforms.uNormBoost.value = skinWCur * 0.9;
+    photoUniforms.uAtmoAmt.value = 0.10 + 0.30 * skinWCur;
+    var midBand = sstep(14, 45, sph.r) * (1 - sstep(150, 250, sph.r));
+    var creepBand = sstep(18, 50, sph.r) * (1 - sstep(130, 220, sph.r));
+    photoUniforms.uCreepAmt.value = 0.55 * creepBand;
+    ladderU.uGlintAmt.value = (1 - skinWCur) * midBand;
+  }
+  ladderU.uTimeW.value = now * 0.001;
+  if (atmoMat) atmoMat.uniforms.uAmt.value = (0.30 + 0.70 * skinWCur) * (1 - arrivalF * 0.75) * 0.85;
+  if (cloudMat) {
+    cloudMat.uniforms.uTime.value = now * 0.001;
+    cloudMat.uniforms.uOpacity.value = 0.82 * sstep(12, 30, sph.r);
+  }
+  // Depth precision follows altitude (near 0.1 at distance 300
+  // leaves ~0.05 units of precision: water, cloud and halo
+  // shells would fight). Near grows with height above the
+  // surface; far stays.
+  var alt = Math.max(0.5, camera.position.length() - PR);
+  var nearT = clamp(alt * 0.22, 0.08, 26);
+  if (Math.abs(camera.near - nearT) > nearT * 0.35) {
+    camera.near = nearT;
+    camera.updateProjectionMatrix();
+  }
+  // Cadence-gated rebakes and the vegetation snapshot.
+  if (now - lastSkinCheck > 700) {
+    lastSkinCheck = now;
+    if (skinWorld !== W.world || skinVersion !== W.worldVersion) queueSkinBake();
+  }
+  if (now - lastCloudCheck > 900) {
+    lastCloudCheck = now;
+    if (cloudWorld !== W.world || cloudVersion !== W.worldVersion) queueCloudBake();
+  }
+  if (flowData && vegPrevWorldRef === W.world && now - vegPrevAt > 25000) snapshotVeg();
+  var midF = sstep(30, 55, sph.r) * (1 - sstep(200, 260, sph.r));
+  updatePoints(midF);
+  updateMarkers();
 }
 
 
@@ -3541,6 +4348,10 @@ function init() {
       'uniform sampler2D uTexSnow; uniform sampler2D uTexSnowN;\n' +
       'uniform sampler2D uMask1; uniform sampler2D uMask2; uniform sampler2D uAO;\n' +
       'uniform float uPhotoOn; uniform float uTileNear; uniform float uTileFar;\n' +
+      'uniform sampler2D uSkin; uniform sampler2D uSkinPrev; uniform float uSkinW; uniform float uSkinFade;\n' +
+      'uniform sampler2D uNoise; uniform float uNormBoost;\n' +
+      'uniform sampler2D uFlowTex; uniform sampler2D uVegPrevTex; uniform float uCreepAmt;\n' +
+      'uniform vec3 uSunDirW; uniform vec3 uAtmoTint; uniform float uAtmoAmt;\n' +
       'vec3 gPhotoN = vec3(0.0, 0.0, 1.0);\n'
     ) + shader.fragmentShader
       .replace('#include <map_fragment>', [
@@ -3582,6 +4393,27 @@ function init() {
         '    nAcc.xy *= (1.0 - farF) * m1.a;',
         '    gPhotoN = normalize(nAcc + vec3(0.0, 0.0, 0.001));',
         '  }',
+        '}',
+        // Zoom ladder: the orbital skin takes over as the cells
+        // shrink on screen (uSkinW is CPU-driven from the
+        // screen size of a cell, ~12px full skin to ~40px none),
+        // its blend edge wandered by the noise texture so it
+        // never reads as a dissolve. Under it, forest creep
+        // tints only real vegetation change against the kept
+        // snapshot, strongest in the descent band.
+        '{',
+        '  float aoS = texture2D(uAO, vMapUv).r;',
+        '  vec3 skinC = mix(texture2D(uSkinPrev, vMapUv).rgb, texture2D(uSkin, vMapUv).rgb, uSkinFade);',
+        '  float nseL = texture2D(uNoise, vMapUv * 28.0).g;',
+        '  float swL = clamp(uSkinW + (nseL - 0.5) * 1.2 * uSkinW * (1.0 - uSkinW), 0.0, 1.0);',
+        '  diffuseColor.rgb = mix(diffuseColor.rgb, skinC * aoS, swL);',
+        '  if (uCreepAmt > 0.003) {',
+        '    vec4 fldL = texture2D(uFlowTex, vMapUv);',
+        '    vec4 prvL = texture2D(uVegPrevTex, vMapUv);',
+        '    float creepL = clamp((fldL.g - prvL.g) * 2.6, -1.0, 1.0);',
+        '    vec3 creepCol = creepL > 0.0 ? vec3(0.30, 0.52, 0.16) : vec3(0.42, 0.32, 0.18);',
+        '    diffuseColor.rgb = mix(diffuseColor.rgb, creepCol * (0.55 + aoS * 0.55), abs(creepL) * uCreepAmt * (1.0 - swL));',
+        '  }',
         '}'
       ].join('\n'))
       .replace('#include <normal_fragment_maps>', [
@@ -3597,11 +4429,71 @@ function init() {
         '    vec3 wP = normalize(normalize(fT) * gPhotoN.x + normalize(fB) * gPhotoN.y + wN * gPhotoN.z);',
         '    normal = normalize(transformDirection(wP, viewMatrix));',
         '  }',
+        '}',
+        // Zoom ladder: at altitude the relief shading is
+        // exaggerated shader-side (geometry untouched, so every
+        // placement stays put) with a perturbation derived from
+        // the precomputed noise texture, fading out as the
+        // skin gives way to the true terrain on descent.
+        'if (uNormBoost > 0.002) {',
+        '  vec2 nUvL = vMapUv * 90.0;',
+        '  float hCL = texture2D(uNoise, nUvL).r;',
+        '  float hXL = texture2D(uNoise, nUvL + vec2(0.35, 0.0)).r;',
+        '  float hYL = texture2D(uNoise, nUvL + vec2(0.0, 0.35)).r;',
+        '  vec3 sNL = vec3((hCL - hXL) * uNormBoost * 1.5, (hCL - hYL) * uNormBoost * 1.5, 1.0);',
+        '  vec3 wN2 = inverseTransformDirection(normal, viewMatrix);',
+        '  vec3 q02 = dFdx(vWPos);',
+        '  vec3 q12 = dFdy(vWPos);',
+        '  vec2 st02 = dFdx(vMapUv);',
+        '  vec2 st12 = dFdy(vMapUv);',
+        '  vec3 fT2 = q02 * st12.t - q12 * st02.t;',
+        '  vec3 fB2 = q12 * st02.s - q02 * st12.s;',
+        '  if (dot(fT2, fT2) > 0.00000001 && dot(fB2, fB2) > 0.00000001) {',
+        '    vec3 wP2 = normalize(normalize(fT2) * sNL.x + normalize(fB2) * sNL.y + wN2 * sNL.z);',
+        '    normal = normalize(transformDirection(wP2, viewMatrix));',
+        '  }',
         '}'
       ].join('\n'));
+    // Zoom ladder: a fresnel atmosphere term in the terrain
+    // shading itself (the shell in the ladder block carries the
+    // halo; this keeps the limb brightening on the surface),
+    // tinted by the local sky and the sun's facing.
+    shader.fragmentShader = shader.fragmentShader.replace('#include <opaque_fragment>', [
+      '{',
+      '  vec3 VvL = normalize(vViewPosition);',
+      '  float frL = pow(1.0 - clamp(dot(normal, VvL), 0.0, 1.0), 3.0);',
+      '  float sfL = clamp(dot(normalize(vWPos), uSunDirW) * 0.5 + 0.5, 0.0, 1.0);',
+      '  outgoingLight += uAtmoTint * (frL * uAtmoAmt * (0.15 + 0.85 * sfL));',
+      '}',
+      '#include <opaque_fragment>'
+    ].join('\n'));
   };
-  terrainMat.customProgramCacheKey = function () { return 'em-photo-terrain-v1'; };
+  terrainMat.customProgramCacheKey = function () { return 'em-photo-terrain-v2'; };
   waterMat = new THREE.MeshStandardMaterial({ roughness: 0.12, metalness: 0.0, transparent: true, opacity: 0.8 });
+  // Zoom ladder: river glints. The D8 flow accumulation (ladder
+  // block) rides the shared field texture; where water is
+  // present AND flow accumulates, the surface roughens down
+  // toward a mirror so the sun strikes a glint along the
+  // derived channel. Inert until the ladder drives uGlintAmt.
+  waterMat.onBeforeCompile = function (shader) {
+    shader.uniforms.uFlowTex = photoUniforms.uFlowTex;
+    shader.uniforms.uGlintAmt = ladderU.uGlintAmt;
+    shader.uniforms.uTimeW = ladderU.uTimeW;
+    shader.uniforms.uReducedW = ladderU.uReducedW;
+    shader.vertexShader = 'varying vec2 vFlowUv;\n' + shader.vertexShader.replace(
+      '#include <uv_vertex>', '#include <uv_vertex>\n\tvFlowUv = uv;');
+    shader.fragmentShader = ('varying vec2 vFlowUv;\n' +
+      'uniform sampler2D uFlowTex; uniform float uGlintAmt; uniform float uTimeW; uniform float uReducedW;\n'
+    ) + shader.fragmentShader.replace('#include <roughnessmap_fragment>', [
+      '#include <roughnessmap_fragment>',
+      '{',
+      '  float flwL = texture2D(uFlowTex, vFlowUv).r;',
+      '  float spkL = uReducedW > 0.5 ? 1.0 : (0.72 + 0.28 * sin(uTimeW * 1.7 + flwL * 46.0 + vFlowUv.x * 220.0));',
+      '  roughnessFactor = mix(roughnessFactor, 0.02, clamp(flwL * 1.6, 0.0, 1.0) * uGlintAmt * spkL);',
+      '}'
+    ].join('\n'));
+  };
+  waterMat.customProgramCacheKey = function () { return 'em-water-glint-v1'; };
 
   dummy = new THREE.Object3D();
   tmpColor = new THREE.Color();
@@ -3661,6 +4553,8 @@ function init() {
   scene.add(birdGroup);
   scene.add(herdGroup);
 
+  buildLadder(); // zoom ladder: atmosphere shell, cloud layer, mid-band points, marker pool
+
   raycaster = new THREE.Raycaster();
   ndc = new THREE.Vector2();
   bindControls();
@@ -3689,6 +4583,35 @@ try {
     setFocus: function (gx, gy) { // headless hook: put the camera target on a cell, snapped (no easing)
       var n = W.world.size;
       tgtG.set(gx - n / 2, 0, gy - n / 2); tgt.copy(tgtG);
+    },
+    setRadius: function (r) { sphG.r = r; }, // headless hook: set the goal orbit radius (zoom ladder probes)
+    ladder: function () { // headless verification hook (zoom ladder): the ladder's live state, inert in normal use
+      var n = W.world.size;
+      return {
+        skinW: Math.round(skinWCur * 1000) / 1000, skinReady: skinReady, skinSize: [SKIN_W, SKIN_H],
+        skinPixelAt: function (gx, gy) {
+          if (!skinPixels) return null;
+          var px = clamp(Math.floor(gx / n * SKIN_W), 0, SKIN_W - 1), py = clamp(Math.floor(gy / n * SKIN_H), 0, SKIN_H - 1);
+          var q = (py * SKIN_W + px) * 4;
+          return [skinPixels[q], skinPixels[q + 1], skinPixels[q + 2]];
+        },
+        flowAt: function (gx, gy) { return flowAcc ? flowAcc[clamp(Math.round(gy), 0, n - 1) * n + clamp(Math.round(gx), 0, n - 1)] : null; },
+        flowParentAt: function (gx, gy) { return flowParent ? flowParent[clamp(Math.round(gy), 0, n - 1) * n + clamp(Math.round(gx), 0, n - 1)] : null; },
+        flowMax: flowMaxCell, flowWetMax: flowWetMaxCell,
+        cloudAt: function (gx, gy) {
+          if (!cloudData) return null;
+          var tx = clamp(Math.floor(gx / n * CLOUD_W), 0, CLOUD_W - 1), ty = clamp(Math.floor(gy / n * CLOUD_H), 0, CLOUD_H - 1);
+          return cloudData[(ty * CLOUD_W + tx) * 4] / 255;
+        },
+        cloudReady: !!cloudData,
+        markers: markerData.map(function (m) { return { id: m.id, gx: Math.round((m.dynamic ? dawnGx() : m.gx) * 10) / 10, gy: m.gy, tag: m.tag, title: m.title }; }),
+        orbit: ladderOrbit, shadowFrozen: renderer ? !renderer.shadowMap.autoUpdate : null,
+        atmo: !!atmoMesh, atmoAmt: atmoMat ? Math.round(atmoMat.uniforms.uAmt.value * 1000) / 1000 : null,
+        clouds: !!cloudMesh, cloudOpacity: cloudMat ? Math.round(cloudMat.uniforms.uOpacity.value * 1000) / 1000 : null,
+        camNear: camera ? camera.near : null,
+        herdPtsOpacity: herdPts ? herdPts.material.opacity : null,
+        vegChange: vegChangeMax
+      };
     },
     resetView: function () { resetView(false); },
     goGround: function () { // stand in the herd's meadow, for headless checks

@@ -1845,6 +1845,45 @@ function surfPos(gx, gy, h, out) { // grid point + flat height -> a point on the
   out.set(cl * Math.sin(lon) * r, Math.sin(lat) * r, cl * Math.cos(lon) * r);
   return out;
 }
+// Ladder fix 2 (Dec 23, 2026): the orbit photograph's surface.
+// From orbit the world must read as a photograph of a planet,
+// and a photograph has no relief: the desk-globe exaggeration
+// (GK 2.4, bounding radius ~140 against PR 80) turns the disc
+// into a crumpled asteroid whose facets shade near-black on the
+// dawn side while the water mirror stays sky-bright (the user's
+// phone shot). So each terrain and water vertex carries a FLAT
+// twin position (the aFlat attribute): the same direction from
+// the centre, at the radius of the surface the SKIN paints
+// there — the water's own surface where the cell is wet, the
+// measured sea level where it is dry. The vertex shader morphs
+// position and normal toward the flat twin as the skin weight
+// rises (uFlat, driven in updateLadder), and back on descent.
+// The skin's classified coast is then the silhouette, and it is
+// smooth because the skin's own sub-cell warp drew it.
+function flatPos(gx, gy, flatH, out) { // direction of (gx, gy) at a flat height -> a point on the photo sphere
+  var lat = latOf(gy), lon = lonOf(gx), cl = Math.cos(lat);
+  var r = PR + flatH * GK * taperAt(lat) * (1 - 0.85 * poleFade(lat));
+  out.set(cl * Math.sin(lon) * r, Math.sin(lat) * r, cl * Math.cos(lon) * r);
+  return out;
+}
+function measureSeaH() { // the world's sea-surface height in h units: the median surface of its deep water
+  var w = W.world, n = w.size, vals = [];
+  for (var i = 0; i < n * n; i++) if (w.waterDepth[i] > 0.5) vals.push((elevCell(i % n, (i / n) | 0) + w.waterDepth[i]) * VSCALE);
+  if (!vals.length) return 0;
+  vals.sort(function (a, b) { return a - b; });
+  return vals[vals.length >> 1];
+}
+function terrainFlatH(gx, gy, seaH) { // the height of the surface the skin paints at this cell
+  // Sea level, for EVERY cell, wet or dry. The first version of
+  // this pass let a wet cell wear its own water surface, and this
+  // world has 242 wet cells standing more than 2 sim metres above
+  // the sea (a lake at +16.9 among them): flattened, each became
+  // a mesa whose side walls hung off the limb as grey fins. From
+  // orbit a real planet's lakes do not deform the silhouette
+  // either; the skin paints them, the sphere stays smooth, and
+  // the coast the skin classifies is the coast the eye sees.
+  return seaH;
+}
 var _fr = { E: new THREE.Vector3(), U: new THREE.Vector3(), S: new THREE.Vector3() },
     _fr2 = { E: new THREE.Vector3(), U: new THREE.Vector3(), S: new THREE.Vector3() };
 function frameAt(gx, gy, fr) { // the local frame: E east, U up (surface normal), S south
@@ -1936,6 +1975,7 @@ function makePhotoUniforms() {
     uSkin: { value: dummyC }, uSkinPrev: { value: dummyC },
     uSkinW: { value: 0 }, uSkinFade: { value: 1 },
     uNoise: { value: dummyC }, uNormBoost: { value: 0 },
+    uFlat: { value: 0 }, // ladder fix 2: relief flattening weight for the orbit photograph (0 = shipped relief, 1 = smooth photo sphere)
     uFlowTex: { value: dummyC }, uVegPrevTex: { value: dummyC },
     uCreepAmt: { value: 0 },
     uSunDirW: { value: new THREE.Vector3(0, 1, 0) },
@@ -2137,6 +2177,7 @@ function buildTerrain() {
     // poles (the honest pinch of grid data on a sphere).
     var cols = n + 1, rows = n;
     var positions = new Float32Array(cols * rows * 3);
+    var flats = new Float32Array(cols * rows * 3);
     var uvs = new Float32Array(cols * rows * 2);
     var idx = [];
     for (var iy = 0; iy < rows; iy++) for (var ix = 0; ix < cols; ix++) {
@@ -2149,6 +2190,7 @@ function buildTerrain() {
     }
     terrainGeo = new THREE.BufferGeometry();
     terrainGeo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+    terrainGeo.setAttribute('aFlat', new THREE.BufferAttribute(flats, 3));
     terrainGeo.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
     terrainGeo.setIndex(idx);
     terrainGeo.userData.n = n;
@@ -2159,13 +2201,19 @@ function buildTerrain() {
     scene.add(terrainMesh);
   }
   var pos = terrainGeo.attributes.position;
-  var v = new THREE.Vector3(), vi2 = 0;
+  var fla = terrainGeo.attributes.aFlat;
+  var seaH = measureSeaH(); lastSeaH = seaH;
+  var v = new THREE.Vector3(), fv = new THREE.Vector3(), vi2 = 0;
   for (var iy2 = 0; iy2 < n; iy2++) for (var ix2 = 0; ix2 <= n; ix2++) {
     var gx2 = ix2 % n;
     surfPos(gx2, iy2, elevCell(gx2, iy2) * VSCALE, v);
-    pos.setXYZ(vi2++, v.x, v.y, v.z);
+    pos.setXYZ(vi2, v.x, v.y, v.z);
+    flatPos(gx2, iy2, terrainFlatH(gx2, iy2, seaH), fv);
+    fla.setXYZ(vi2, fv.x, fv.y, fv.z);
+    vi2++;
   }
   pos.needsUpdate = true;
+  fla.needsUpdate = true;
   terrainGeo.computeVertexNormals();
   averageSeamNormals(terrainGeo, n + 1, n);
 }
@@ -2253,7 +2301,7 @@ function updateTexture() {
 }
 
 // ---------- water: a surface only where the field is wet ----------
-var _wv = null; // allocated in init()
+var _wv = null, _wv2 = null; // allocated in init()
 function buildWater() {
   var w = W.world, n = w.size, e = w.elevation, wd = w.waterDepth;
   var CW = n + 1;
@@ -2271,6 +2319,7 @@ function buildWater() {
   }
   var cornerIndex = new Int32Array(CW * CW).fill(-1);
   var positions = [];
+  var flats = []; // ladder fix 2: each corner's flat twin (see flatPos)
   var wuvs = []; // grid uv per corner, for the ladder's flow-glint sampling
   for (var c = 0; c < CW * CW; c++) {
     if (!cc[c]) continue;
@@ -2284,6 +2333,17 @@ function buildWater() {
     var wh = (cy === 0 || cy === n) ? poleRowHeight(wy2) + 0.04 : (ch[c] / cc[c]) * VSCALE + 0.04;
     surfPos(cx % n, wy2, wh, _wv);
     positions.push(_wv.x, _wv.y, _wv.z);
+    // The flat twin rides a hair above the terrain's flat twin
+    // (+0.10 radial) so the photo sphere never z-fights its own
+    // seabed. Its height is the sea's at EVERY corner, not the
+    // corner's own surface: a high lake's own surface became a
+    // mesa in the photo (see terrainFlatH), and the water sheet
+    // over it did the same.
+    var fh = lastSeaH;
+    flatPos(cx % n, wy2, fh, _wv2);
+    var flr = _wv2.length() || 1;
+    _wv2.multiplyScalar((flr + 0.10) / flr);
+    flats.push(_wv2.x, _wv2.y, _wv2.z);
   }
   var indices = [];
   for (y = 0; y < n; y++) for (x = 0; x < n; x++) {
@@ -2296,6 +2356,7 @@ function buildWater() {
   }
   var geo = new THREE.BufferGeometry();
   geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  geo.setAttribute('aFlat', new THREE.Float32BufferAttribute(flats, 3));
   geo.setAttribute('uv', new THREE.Float32BufferAttribute(wuvs, 2));
   geo.setIndex(indices);
   geo.computeVertexNormals();
@@ -2687,7 +2748,43 @@ function resetView(snap) {
   lastBoundR = boundR;
   var centreDist = boundR / Math.sin(halfMin);
   var surfRt = surfRadius(cx, cy, groundAt(cx, cy));
-  sphG.r = clamp(centreDist - surfRt, 150, 850); // sph.r is measured from the surface point
+  fitReliefR = clamp(centreDist - surfRt, 150, 850); // sph.r is measured from the surface point
+  // Ladder fix 2 follow-up (Dec 23, 2026): the relief fit above
+  // is the right fit for the DESCENT and the ground, but the
+  // orbit silhouette is no longer the relief bound. Once the
+  // photograph takes over, the terrain has flattened onto the
+  // photo sphere (bounding radius ~78, not ~140), so fitting
+  // the relief bound left the disc small inside a wide halo
+  // ring. The opening fit therefore measures the FLAT bound:
+  // the photo sphere's own bounding radius, widened by the
+  // atmosphere shell's proportion (x1.18, so the fitted object
+  // is disc plus the halo that hugs it), with the same margin
+  // discipline as the relief fit. resetView stores both goals
+  // and arms fitHome; frame() blends the goal between them
+  // with flatCur, the same smoothed weight that morphs the
+  // mesh, so the framing hands back to the relief fit on
+  // descent at exactly the pace the mountains return.
+  if (!_fitTmp) _fitTmp = new THREE.Vector3();
+  // Anchor on lastSeaH, the very value the flat twins were
+  // built with (buildTerrain), so the fit and the shell track
+  // the rendered geometry by construction; a fresh
+  // measureSeaH() here can disagree with the twins by the
+  // sea's own drift between rebuilds (measured: twins built
+  // at seaH -0.978 while a later fresh measure read -0.04).
+  // Before the first terrain build lastSeaH is still 0 and
+  // measuring is the only option; the twins built moments
+  // later use that same value on the same fields.
+  var seaH2 = lastSeaH || measureSeaH();
+  var flatR = 0; // the true max twin radius: sea level sits a little under PR on this world (~78), and a PR floor here would silently restore the shell float this follow-up removes
+  for (var fy = 0; fy < n; fy += 2) for (var fx = 0; fx < n; fx += 2) {
+    flatPos(fx, fy, seaH2, _fitTmp);
+    var fr2 = _fitTmp.length();
+    if (fr2 > flatR) flatR = fr2;
+  }
+  lastFlatR = flatR;
+  fitFlatR = clamp((flatR * 1.18 * 1.03 + 2) / Math.sin(halfMin) - surfRt, 150, 850);
+  fitHome = true;
+  sphG.r = fitReliefR + (fitFlatR - fitReliefR) * flatCur;
   sphG.th = 0.85; sphG.ph = 0.99;
   if (snap) { sph.r = sphG.r; sph.th = sphG.th; sph.ph = sphG.ph; tgt.copy(tgtG); }
 }
@@ -2771,6 +2868,7 @@ function bindControls() {
       var dist = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
       var mid = { x: (pts[0].x + pts[1].x) / 2, y: (pts[0].y + pts[1].y) / 2 };
       if (lastPinch3 > 0 && lastMid3) {
+        fitHome = false; // the user has taken the framing (ladder fix 2 follow-up)
         sphG.r = clamp(sphG.r * (lastPinch3 / dist), 2.2, 1000); // 2.2: the last stretch of pinch is the arrival — ground level, horizon up
         panBy(mid.x - lastMid3.x, mid.y - lastMid3.y);
       }
@@ -2832,6 +2930,7 @@ function bindControls() {
   el.addEventListener('pointercancel', endP3);
   el.addEventListener('wheel', function (ev) {
     ev.preventDefault();
+    fitHome = false; // the user has taken the framing (ladder fix 2 follow-up)
     sphG.r = clamp(sphG.r * (ev.deltaY > 0 ? 1.13 : 0.885), 2.2, 1000);
   }, { passive: false });
   el.addEventListener('dblclick', function () { resetView(false); });
@@ -2866,6 +2965,13 @@ function frame(now) {
     var throttle = qLevel >= 2 ? 260 : 130;
     if ((W.worldVersion !== builtVersion || floraDirty) && now - lastBuild > throttle) fullRebuild(now);
   }
+  // Ladder fix 2 follow-up: while the reset framing holds
+  // (fitHome, cleared the moment the user zooms), the goal
+  // radius rides flatCur between the relief fit and the flat
+  // fit stored by resetView. flatCur moves in bounded steps
+  // (0.15 of the remaining distance per frame), so the goal
+  // can never jump; the damped easing below smooths it again.
+  if (fitHome && fitReliefR) sphG.r = fitReliefR + (fitFlatR - fitReliefR) * flatCur;
   // Damped camera: goals ease, the view glides.
   var k = 1 - Math.exp(-dt / 110);
   sph.r += (sphG.r - sph.r) * k;
@@ -2901,7 +3007,18 @@ function frame(now) {
   // the old behaviour). The offset length grows by the anchor's
   // own radius as it sinks to the centre, so the camera keeps
   // its distance from the surface it is looking at.
-  var orbB = sstep(120, 200, sph.r);
+  // Ladder fix 2 follow-up: the blend band's top follows the
+  // flat fit when the fit is tighter than the shipped band.
+  // On wide screens fitFlatR is the 150 clamp floor, INSIDE
+  // the shipped 120..200 band: the landscape opening sat at
+  // orbB 0.32, still anchored two-thirds on the surface point,
+  // so the globe hung low and clipped the frame's bottom (the
+  // fix-1 fault, surviving at wide aspects). The band now
+  // completes by the flat fit; at portrait fits (311) both
+  // edges are exactly the shipped 120 and 200.
+  var orbLo = fitFlatR > 0 ? Math.min(120, fitFlatR * 0.55) : 120;
+  var orbHi = fitFlatR > 0 ? Math.min(200, fitFlatR * 0.95) : 200;
+  var orbB = sstep(orbLo, orbHi, sph.r);
   _camA.copy(_camT).multiplyScalar(1 - orbB);
   var offR = sph.r + orbB * _camT.length();
   var sp = Math.sin(sph.ph);
@@ -2988,12 +3105,19 @@ function frame(now) {
 //   the glint sparkle. Everything below only READS the sim
 //   fields; SIM_CORE is untouched.
 // ============================================================
-var ladderOrbit = false;        // camera in the orbital band (sph.r > 175)
+var ladderOrbit = false;        // camera in the orbital band (edge follows the flat fit, capped at 175: see updateLadder)
 var lastBoundR = 0;             // measured planet bounding radius from the last resetView (ladder fix)
 var skinOceanAvg = null;        // mean deep-water colour of the current skin bake (ladder fix)
 var floraFadeCur = -1;          // last applied flora altitude fade (ladder fix)
 var _wTarget = null;            // water colour target temp (allocated in buildLadder)
 var skinWCur = 0;               // smoothed skin weight actually fed to the shader
+var flatCur = 0;                // smoothed relief-flattening weight (ladder fix 2), driven with skinWCur
+var fitHome = false;            // the reset framing still holds (ladder fix 2 follow-up): until the user zooms, frame() blends the goal radius between the relief fit and the flat fit with flatCur
+var fitReliefR = 0, fitFlatR = 0; // the two fit goals stored by the last resetView, in sph.r units (from the target surface point)
+var lastFlatR = 0;              // measured photo-sphere bounding radius from the last resetView (ladder fix 2 follow-up)
+var atmoScaleCur = 1;           // last applied atmosphere shell scale (ladder fix 2 follow-up)
+var _fitTmp = null;             // resetView flat-bound measurement temp (allocated in resetView)
+var lastSeaH = 0;               // sea-surface height (h units) measured at the last terrain build (ladder fix 2)
 var skinReady = false;          // first skin bake has landed
 var reducedMotion = !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
 var _sd2 = null;                // second sun temp vector (allocated in buildLadder)
@@ -3480,6 +3604,10 @@ function updatePoints(midF) {
     for (var k = 0; k < herd.animals.length; k++) { ax += herd.animals[k].x; az += herd.animals[k].z; }
     ax = ax / herd.animals.length + n / 2; az = az / herd.animals.length + n / 2;
     surfPos(ax, az, elevAt(ax, az) + 2.5, _pv);
+    // Ladder fix 2: the marker rides the same flattening as the
+    // ground under it, or at mid-band it floats over the photo
+    // sphere by the height of the relief it replaced.
+    if (flatCur > 0.001 && _mv) { flatPos(ax, az, lastSeaH, _mv); _pv.lerp(_mv, flatCur); }
     var hp = herdPts.geometry.attributes.position;
     hp.setXYZ(0, _pv.x, _pv.y, _pv.z); hp.needsUpdate = true;
     herdPts.material.opacity = 0.9 * midF;
@@ -3694,7 +3822,7 @@ function applyFloraFade() {
   // sub-pixel from orbit, so it is left alone.
   if (birdGroup) birdGroup.visible = vis;
 }
-function floraFadeTarget() { return 1 - sstep(95, 160, sph.r); } // full flora by r=95, gone by r=160 (orbit starts at 175)
+function floraFadeTarget() { return 1 - sstep(95, 160, sph.r); } // full flora by r=95, gone by r=160 (the orbital band starts at the flat fit x0.92, capped at 175)
 
 // ---------- per-frame ladder drive ----------
 var lastSkinCheck = 0, lastCloudCheck = 0;
@@ -3703,7 +3831,16 @@ function updateLadder(now, dtSec) {
   // freezing, never by toggling castShadow, which recompiles)
   // and suspend flora rebuilds; leaving the band runs one full
   // rebuild so the deferred flora lands before it is visible.
-  var orb = sph.r > 175;
+  // Ladder fix 2 follow-up: the band edge follows the flat
+  // fit. The opening radius is now fitFlatR, which on wide
+  // screens is the 150 clamp floor, BELOW the shipped edge of
+  // 175: the landscape opening sat outside its own orbital
+  // band, shadows live and flora rebuilding under a full-frame
+  // photograph. The edge is now the flat fit (x0.92) capped at
+  // the shipped 175, so every opening is inside its band and
+  // portrait keeps exactly the shipped edge.
+  var orbEdge = fitFlatR > 0 ? Math.min(175, fitFlatR * 0.92) : 175;
+  var orb = sph.r > orbEdge;
   if (orb !== ladderOrbit) {
     ladderOrbit = orb;
     if (renderer) {
@@ -3720,6 +3857,55 @@ function updateLadder(now, dtSec) {
   var target = (1 - sstep(12, 40, pxPerCell)) * (skinReady ? 1 : 0);
   skinWCur += (target - skinWCur) * 0.18;
   if (Math.abs(target - skinWCur) < 0.002) skinWCur = target;
+  // Ladder fix 2: the relief flattening follows the skin weight
+  // (full flat only once the photograph has essentially taken
+  // over, gone again before the flora band on descent), smoothed
+  // at the same discipline so a hard pinch cannot move a
+  // mountain in one frame: the per-frame vertex travel is the
+  // smoothing step times the remaining morph distance.
+  var flatTarget = sstep(0.45, 0.97, skinWCur);
+  flatCur += (flatTarget - flatCur) * 0.15;
+  if (Math.abs(flatTarget - flatCur) < 0.002) flatCur = flatTarget;
+  if (photoUniforms) photoUniforms.uFlat.value = flatCur;
+  // Ladder fix 2 follow-up: the halo shell was sized for the
+  // relief world (PR x 1.18 = 94.4) and floated ~16 units off
+  // the flattened photo sphere, reading as a wide pale ring
+  // around a small disc. It now scales with the same smoothed
+  // flattening weight: at full flat its radius is the photo
+  // sphere's radius times the shell's own 1.18 proportion, so
+  // it hugs the flat surface exactly as it hugged the base
+  // sphere before; at weight 0 the scale is exactly 1 and the
+  // ground band keeps the shipped shell. flatCur's bounded
+  // steps bound the shell's motion too. The photo sphere's
+  // radius is read LIVE from lastSeaH (the twins' own sea
+  // level: their max radius is PR + seaH x GK, at the
+  // equator), not from the resetView snapshot, so the shell
+  // stays glued to the current twins even when the living
+  // sim's sea drifts between a rebuild and the next reset.
+  if (atmoMesh) {
+    atmoScaleCur = 1 + ((PR + lastSeaH * GK) / PR - 1) * flatCur;
+    atmoMesh.scale.setScalar(atmoScaleCur);
+  }
+  // Ladder fix 2: the herd stands on the relief, so it flattens
+  // with it. The animals' positions are world-space children of
+  // herdGroup, so one radial scale about the planet centre by
+  // the ratio of the home cell's flat radius to its relief
+  // radius, blended by the same smoothed weight, sets them on
+  // the photo sphere at orbit and back on the ground on descent.
+  // At weight 0 the scale is exactly 1 and the ground band is
+  // untouched. (First version left the herd alone on the theory
+  // it would be sub-pixel at orbit; at a limb-side meadow it
+  // floated a body's height and more over the flattened disc.)
+  if (herdGroup) {
+    var herdScale = 1;
+    if (flatCur > 0.001 && herd.home && _pv && _mv) {
+      surfPos(herd.home.x + 0.5, herd.home.y + 0.5, groundAt(herd.home.x, herd.home.y), _pv);
+      flatPos(herd.home.x + 0.5, herd.home.y + 0.5, lastSeaH, _mv);
+      var homeR = _pv.length();
+      if (homeR > 1) herdScale = 1 + (_mv.length() / homeR - 1) * flatCur;
+    }
+    herdGroup.scale.setScalar(herdScale);
+  }
   if (skinFadeT < 1) skinFadeT = Math.min(1, skinFadeT + 0.05);
   if (photoUniforms) {
     photoUniforms.uSkinW.value = skinWCur;
@@ -4466,9 +4652,15 @@ function init() {
   terrainMat.onBeforeCompile = function (shader) {
     terrainShader = shader;
     for (var k in photoUniforms) shader.uniforms[k] = photoUniforms[k];
-    shader.vertexShader = 'varying vec3 vWPos;\n' + shader.vertexShader.replace(
-      '#include <worldpos_vertex>',
-      '#include <worldpos_vertex>\n\tvWPos = (modelMatrix * vec4(transformed, 1.0)).xyz;');
+    shader.vertexShader = ('varying vec3 vWPos;\n' +
+      'attribute vec3 aFlat; uniform float uFlat;\n'
+    ) + shader.vertexShader
+      .replace('#include <beginnormal_vertex>',
+        '#include <beginnormal_vertex>\n\tobjectNormal = normalize(mix(objectNormal, normalize(aFlat), uFlat));')
+      .replace('#include <begin_vertex>',
+        '#include <begin_vertex>\n\ttransformed = mix(transformed, aFlat, uFlat);')
+      .replace('#include <worldpos_vertex>',
+        '#include <worldpos_vertex>\n\tvWPos = (modelMatrix * vec4(transformed, 1.0)).xyz;');
     shader.fragmentShader = (
       'varying vec3 vWPos;\n' +
       'uniform sampler2D uTexGrass; uniform sampler2D uTexGrassN;\n' +
@@ -4482,7 +4674,8 @@ function init() {
       'uniform sampler2D uNoise; uniform float uNormBoost;\n' +
       'uniform sampler2D uFlowTex; uniform sampler2D uVegPrevTex; uniform float uCreepAmt;\n' +
       'uniform vec3 uSunDirW; uniform vec3 uAtmoTint; uniform float uAtmoAmt;\n' +
-      'vec3 gPhotoN = vec3(0.0, 0.0, 1.0);\n'
+      'vec3 gPhotoN = vec3(0.0, 0.0, 1.0);\n' +
+      'vec3 gSkinC = vec3(0.0); float gSwL = 0.0;\n'
     ) + shader.fragmentShader
       .replace('#include <map_fragment>', [
         '#include <map_fragment>',
@@ -4536,7 +4729,14 @@ function init() {
         '  vec3 skinC = mix(texture2D(uSkinPrev, vMapUv).rgb, texture2D(uSkin, vMapUv).rgb, uSkinFade);',
         '  float nseL = texture2D(uNoise, vMapUv * 28.0).g;',
         '  float swL = clamp(uSkinW + (nseL - 0.5) * 1.2 * uSkinW * (1.0 - uSkinW), 0.0, 1.0);',
-        '  diffuseColor.rgb = mix(diffuseColor.rgb, skinC * aoS, swL);',
+        // Ladder fix 2: the bake already carries its AO (bakeSkin
+        // multiplies it in), so the skin enters the diffuse ONCE;
+        // the old second multiply by aoS darkened the skin path
+        // by up to ~0.6x again in the hollows. The values are
+        // also kept for the photographic light at the end of the
+        // fragment (see the opaque_fragment injection below).
+        '  diffuseColor.rgb = mix(diffuseColor.rgb, skinC, swL);',
+        '  gSkinC = skinC; gSwL = swL;',
         '  if (uCreepAmt > 0.003) {',
         '    vec4 fldL = texture2D(uFlowTex, vMapUv);',
         '    vec4 prvL = texture2D(uVegPrevTex, vMapUv);',
@@ -4589,6 +4789,25 @@ function init() {
     // halo; this keeps the limb brightening on the surface),
     // tinted by the local sky and the sun's facing.
     shader.fragmentShader = shader.fragmentShader.replace('#include <opaque_fragment>', [
+      // Ladder fix 2: the orbit photograph's light. As the skin
+      // takes over (gSwL), the surface stops answering to the
+      // ground lighting stack (facet normals, shadow map,
+      // hemisphere) and is lit the way a satellite photograph
+      // is: the baked colour modulated by ONE smooth terminator
+      // term from the local sun elevation, bright on the day
+      // side, a warm band at the terminator, and a night floor
+      // of 0.10 so the dark side is dark but never clipped to
+      // black. Land can no longer render blacker than the
+      // photo's own night, and the water (same treatment in its
+      // own material) can no longer out-shine it. At gSwL 0 the
+      // shipped lighting is untouched, exactly.
+      '{',
+      '  float pElev = dot(normalize(vWPos), uSunDirW);',
+      '  float pDay = smoothstep(-0.10, 0.30, pElev);',
+      '  float pWarm = clamp(1.0 - abs(pElev - 0.03) / 0.20, 0.0, 1.0) * 0.45;',
+      '  vec3 pCol = gSkinC * mix(vec3(1.0), vec3(1.10, 0.84, 0.60), pWarm) * mix(0.10, 1.0, pDay);',
+      '  outgoingLight = mix(outgoingLight, pCol, gSwL);',
+      '}',
       '{',
       '  vec3 VvL = normalize(vViewPosition);',
       '  float frL = pow(1.0 - clamp(dot(normal, VvL), 0.0, 1.0), 3.0);',
@@ -4598,7 +4817,7 @@ function init() {
       '#include <opaque_fragment>'
     ].join('\n'));
   };
-  terrainMat.customProgramCacheKey = function () { return 'em-photo-terrain-v2'; };
+  terrainMat.customProgramCacheKey = function () { return 'em-photo-terrain-v3'; };
   waterMat = new THREE.MeshStandardMaterial({ roughness: 0.12, metalness: 0.0, transparent: true, opacity: 0.8 });
   // Zoom ladder: river glints. The D8 flow accumulation (ladder
   // block) rides the shared field texture; where water is
@@ -4610,10 +4829,31 @@ function init() {
     shader.uniforms.uGlintAmt = ladderU.uGlintAmt;
     shader.uniforms.uTimeW = ladderU.uTimeW;
     shader.uniforms.uReducedW = ladderU.uReducedW;
-    shader.vertexShader = 'varying vec2 vFlowUv;\n' + shader.vertexShader.replace(
-      '#include <uv_vertex>', '#include <uv_vertex>\n\tvFlowUv = uv;');
+    // Ladder fix 2: the water flattens with the terrain (aFlat /
+    // uFlat, shared uniforms) and takes the same photographic
+    // light at orbit (see the terrain injection): the skin's
+    // own colour at this uv, modulated by the one terminator
+    // term. The mirror palette and the GGX glint remain the
+    // ground truth at uSkinW 0, untouched.
+    shader.uniforms.uSkinW = photoUniforms.uSkinW;
+    shader.uniforms.uSkin = photoUniforms.uSkin;
+    shader.uniforms.uSkinPrev = photoUniforms.uSkinPrev;
+    shader.uniforms.uSkinFade = photoUniforms.uSkinFade;
+    shader.uniforms.uSunDirW = photoUniforms.uSunDirW;
+    shader.uniforms.uFlat = photoUniforms.uFlat;
+    shader.vertexShader = ('varying vec2 vFlowUv;\n' +
+      'attribute vec3 aFlat; uniform float uFlat; varying vec3 vWPosW;\n'
+    ) + shader.vertexShader
+      .replace('#include <uv_vertex>', '#include <uv_vertex>\n\tvFlowUv = uv;')
+      .replace('#include <beginnormal_vertex>',
+        '#include <beginnormal_vertex>\n\tobjectNormal = normalize(mix(objectNormal, normalize(aFlat), uFlat));')
+      .replace('#include <begin_vertex>',
+        '#include <begin_vertex>\n\ttransformed = mix(transformed, aFlat, uFlat);')
+      .replace('#include <worldpos_vertex>',
+        '#include <worldpos_vertex>\n\tvWPosW = (modelMatrix * vec4(transformed, 1.0)).xyz;');
     shader.fragmentShader = ('varying vec2 vFlowUv;\n' +
-      'uniform sampler2D uFlowTex; uniform float uGlintAmt; uniform float uTimeW; uniform float uReducedW;\n'
+      'uniform sampler2D uFlowTex; uniform float uGlintAmt; uniform float uTimeW; uniform float uReducedW;\n' +
+      'uniform sampler2D uSkin; uniform sampler2D uSkinPrev; uniform float uSkinFade; uniform float uSkinW; uniform vec3 uSunDirW; varying vec3 vWPosW;\n'
     ) + shader.fragmentShader.replace('#include <roughnessmap_fragment>', [
       '#include <roughnessmap_fragment>',
       '{',
@@ -4621,13 +4861,23 @@ function init() {
       '  float spkL = uReducedW > 0.5 ? 1.0 : (0.72 + 0.28 * sin(uTimeW * 1.7 + flwL * 46.0 + vFlowUv.x * 220.0));',
       '  roughnessFactor = mix(roughnessFactor, 0.02, clamp(flwL * 1.6, 0.0, 1.0) * uGlintAmt * spkL);',
       '}'
+    ].join('\n')).replace('#include <opaque_fragment>', [
+      '{',
+      '  vec3 wSkin = mix(texture2D(uSkinPrev, vFlowUv).rgb, texture2D(uSkin, vFlowUv).rgb, uSkinFade);',
+      '  float wElev = dot(normalize(vWPosW), uSunDirW);',
+      '  float wDay = smoothstep(-0.10, 0.30, wElev);',
+      '  float wWarm = clamp(1.0 - abs(wElev - 0.03) / 0.20, 0.0, 1.0) * 0.45;',
+      '  vec3 wCol = wSkin * mix(vec3(1.0), vec3(1.10, 0.84, 0.60), wWarm) * mix(0.10, 1.0, wDay);',
+      '  outgoingLight = mix(outgoingLight, wCol, uSkinW);',
+      '}',
+      '#include <opaque_fragment>'
     ].join('\n'));
   };
-  waterMat.customProgramCacheKey = function () { return 'em-water-glint-v1'; };
+  waterMat.customProgramCacheKey = function () { return 'em-water-glint-v2'; };
 
   dummy = new THREE.Object3D();
   tmpColor = new THREE.Color();
-  _wv = new THREE.Vector3();
+  _wv = new THREE.Vector3(); _wv2 = new THREE.Vector3();
   _camT = new THREE.Vector3(); _camOff = new THREE.Vector3(); _look = new THREE.Vector3(); _camA = new THREE.Vector3();
   _sdTmp = new THREE.Vector3();
   var trunkGeo = new THREE.CylinderGeometry(0.10, 0.16, 1.15, 5);
@@ -4714,7 +4964,7 @@ try {
       var n = W.world.size;
       tgtG.set(gx - n / 2, 0, gy - n / 2); tgt.copy(tgtG);
     },
-    setRadius: function (r) { sphG.r = r; }, // headless hook: set the goal orbit radius (zoom ladder probes)
+    setRadius: function (r) { fitHome = false; sphG.r = r; }, // headless hook: set the goal orbit radius (zoom ladder probes); like a user zoom, it takes the framing
     ladder: function () { // headless verification hook (zoom ladder): the ladder's live state, inert in normal use
       var n = W.world.size;
       return {
@@ -4736,7 +4986,11 @@ try {
         cloudReady: !!cloudData,
         markers: markerData.map(function (m) { return { id: m.id, gx: Math.round((m.dynamic ? dawnGx() : m.gx) * 10) / 10, gy: m.gy, tag: m.tag, title: m.title }; }),
         orbit: ladderOrbit, shadowFrozen: renderer ? !renderer.shadowMap.autoUpdate : null,
+        flatW: Math.round(flatCur * 1000) / 1000, seaH: Math.round(lastSeaH * 1000) / 1000,
         boundR: Math.round(lastBoundR * 10) / 10,
+        fitHome: fitHome, fitReliefR: Math.round(fitReliefR * 10) / 10, fitFlatR: Math.round(fitFlatR * 10) / 10,
+        flatR: Math.round(lastFlatR * 10) / 10, goalR: Math.round(sphG.r * 10) / 10,
+        atmoScale: Math.round(atmoScaleCur * 1000) / 1000,
         floraF: Math.round(floraFadeTarget() * 1000) / 1000, floraApplied: Math.round(floraFadeCur * 1000) / 1000,
         floraVis: trunks ? trunks.visible : null, floraScale: trunks ? Math.round(trunks.scale.x * 1000) / 1000 : null,
         rocksVis: rocksMesh ? rocksMesh.visible : null,
@@ -4754,7 +5008,16 @@ try {
     },
     resetView: function () { resetView(false); },
     goGround: function () { // stand in the herd's meadow, for headless checks
-      if (herd.home) { tgtG.set(herd.wx + 7, 0, herd.wz + 5); sphG.r = 10; sphG.ph = 1.38; sphG.th = 2.2; }
+      if (herd.home) { fitHome = false; tgtG.set(herd.wx + 7, 0, herd.wz + 5); sphG.r = 10; sphG.ph = 1.38; sphG.th = 2.2; }
+    },
+    pickAt: function (nx, ny) { // headless verification hook (ladder fix 2): which cell and mesh a screen point (NDC) hits
+      if (!raycaster || !terrainMesh) return null;
+      ndc.set(nx, ny);
+      raycaster.setFromCamera(ndc, camera);
+      var hits = raycaster.intersectObjects(waterMesh ? [terrainMesh, waterMesh] : [terrainMesh], false);
+      if (!hits.length) return null;
+      var cell = camCellOf(hits[0].point);
+      return { gx: Math.round(cell.gx * 10) / 10, gy: Math.round(cell.gy * 10) / 10, mesh: hits[0].object === waterMesh ? 'water' : 'terrain' };
     },
     probe: probe,
     get ready() { return ready; },

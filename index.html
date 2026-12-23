@@ -152,9 +152,11 @@
 
 <div id="dock">
   <div id="dockRow">
-    <button class="tBtn on" data-speed="0" title="Pause">⏸</button>
-    <button class="tBtn" data-speed="1" title="Normal speed">▶</button>
-    <button class="tBtn" data-speed="10" title="Ten times speed">⏩</button>
+    <button class="tBtn on" data-speed="0" title="Pause the world's clock">⏸</button>
+    <button class="tBtn" data-speed="0.05" title="Slow — a full day lasts about 8 minutes">🐢</button>
+    <button class="tBtn" data-speed="0.5" title="Brisk — a full day in about 48 seconds">▶</button>
+    <button class="tBtn" data-speed="12" title="Time-lapse — a full day in about 2 seconds">⏩</button>
+    <button class="tBtn" id="sunHoldBtn" title="Hold the light here — the sun stays, the world keeps living">🌇</button>
     <span id="clockRead">the world is still</span>
     <div class="dockSep"></div>
     <button class="tool on" data-tool="inspect"><span class="ic">◎</span><span class="lb">Look</span></button>
@@ -745,7 +747,8 @@ var N = world.size;
 var lens = 'living';
 var tool = 'inspect';
 var brushRadius = 7;
-var speed = 0; // 0 pause, 1 -> 12 sim-hours/s, 10 -> 120 sim-hours/s
+var speed = 0; // sim-hours per real second: 0 pause · 0.05 slow (a day ≈ 8 min) · 0.5 brisk (a day ≈ 48 s) · 12 time-lapse (a day ≈ 2 s)
+var sunHold = false, sunHoldHour = 0; // 'hold this moment': the LIGHT freezes, the world's own clock keeps living
 var cam = { scale: 4, ox: 0, oy: 0 };
 var fitScale = 4;
 var dirty = true; // save flag: set by edits and sim steps, cleared by saveWorld
@@ -1133,6 +1136,13 @@ function renderAlbedo() {
 
 // ---------- light pass: sun/moon palette over the cached albedo ----------
 function continuousHour() {
+  // The light's clock, read by both renderers and by the life
+  // layer's activity rhythm. Holding the sun freezes THIS — the
+  // light, the sky, the rhythm of the creatures — while the
+  // world's own tick (temperature, water, growth) keeps its
+  // honest pace underneath it. The hold is a viewing instrument,
+  // not a change to the world.
+  if (sunHold) return sunHoldHour;
   return hourOfDay(world) + (speed > 0 ? clamp(tickAcc, 0, 0.999) : 0);
 }
 function renderLight() {
@@ -1332,7 +1342,10 @@ function refreshHud() {
   seedLine.textContent = seedCode(world) + ' · ' + (world.mode === 'continent' ? 'generated continent' : 'blank canvas');
   var h = hourOfDay(world);
   var phase = h < 5 ? 'deep night' : h < 7 ? 'dawn' : h < 11 ? 'morning' : h < 14 ? 'midday' : h < 17 ? 'afternoon' : h < 19.5 ? 'dusk' : h < 21 ? 'evening' : 'night';
-  clockRead.textContent = speed === 0 ? 'paused · ' + phase : phase + ' · the world is living';
+  clockRead.textContent = sunHold ? 'light held · ' + phase + ' stays'
+    : speed === 0 ? 'paused · ' + phase
+    : speed <= 0.05 ? phase + ' · a slow day'
+    : phase + ' · the world is living';
 }
 
 // ---------- input: camera + brushes ----------
@@ -1468,11 +1481,17 @@ document.querySelectorAll('.tool[data-tool]').forEach(function (b) {
     if (tool !== 'inspect') closeInspect();
   });
 });
-document.querySelectorAll('.tBtn').forEach(function (b) {
+document.querySelectorAll('.tBtn[data-speed]').forEach(function (b) {
   b.addEventListener('click', function () {
-    document.querySelectorAll('.tBtn').forEach(function (x) { x.classList.remove('on'); });
-    b.classList.add('on'); speed = parseInt(b.dataset.speed, 10); refreshHud();
+    document.querySelectorAll('.tBtn[data-speed]').forEach(function (x) { x.classList.remove('on'); });
+    b.classList.add('on'); speed = parseFloat(b.dataset.speed); refreshHud();
   });
+});
+var sunHoldBtn = document.getElementById('sunHoldBtn');
+sunHoldBtn.addEventListener('click', function () {
+  if (!sunHold) { sunHoldHour = continuousHour(); sunHold = true; sunHoldBtn.classList.add('on'); }
+  else { sunHold = false; sunHoldBtn.classList.remove('on'); }
+  refreshHud();
 });
 var brushSizeEl = document.getElementById('brushSize');
 var brushBtnLabel = document.getElementById('brushBtnLabel');
@@ -1546,7 +1565,7 @@ var lastTime = performance.now(), tickAcc = 0;
 function loop(now) {
   var dt = Math.min(250, now - lastTime); lastTime = now;
   if (speed > 0) {
-    tickAcc += dt / 1000 * speed * 12; // 1x = 12 sim-hours per real second (a day ~ 2 s, spec §5.2)
+    tickAcc += dt / 1000 * speed; // speed is sim-hours per real second (see the dock's speed buttons)
     var steps = Math.floor(tickAcc);
     tickAcc -= steps;
     if (steps > 0) {
@@ -1842,6 +1861,19 @@ function applyPhotoMaterials() {
     trunkMat.color.set(0xffffff);
     trunkMat.needsUpdate = true;
   }
+  if (grownCanopyMat && !grownCanopyMat.map) {
+    grownCanopyMat.map = photoTex.canopy.map;
+    grownCanopyMat.normalMap = photoTex.canopy.nrm;
+    grownCanopyMat.normalScale.set(0.85, 0.85);
+    grownCanopyMat.needsUpdate = true;
+  }
+  if (grownBranchMat && !grownBranchMat.map) {
+    grownBranchMat.map = photoTex.bark.map;
+    grownBranchMat.normalMap = photoTex.bark.nrm;
+    grownBranchMat.normalScale.set(0.9, 0.9);
+    grownBranchMat.color.set(0xffffff);
+    grownBranchMat.needsUpdate = true;
+  }
   photoApplied = true;
   floraDirty = true; // crown instance colours re-tint against the photo
 }
@@ -2038,22 +2070,36 @@ function buildFlora() {
       if (w.vegetation[i] > 0.68) cand.push(i); // dense stands earn a second crown
     }
   }
+  // Life-first growth (Addendum B): the forest nearest the
+  // camera's focus is GROWN — procedural branching archetypes
+  // shaped by each cell's own moisture — and the far forest keeps
+  // the cheap blob form as an honest distance LOD. Candidates are
+  // walked nearest-first so the grown cap is spent where the eye
+  // actually is.
+  if (tgtG) { floraFocus.x = tgtG.x; floraFocus.z = tgtG.z; floraFocus.band = focusBand(); }
+  var fcx = floraFocus.x + n / 2, fcy = floraFocus.z + n / 2; // focus, in cell space
+  var band = floraFocus.band;
+  var grownR = [58, 50, 42][band], grownCapTotal = [780, 560, 340][band];
+  var order = cand.map(function (ci) {
+    var cx2 = ci % n, cy2 = (ci / n) | 0;
+    var dx2 = cx2 - fcx, dy2 = cy2 - fcy;
+    return { i: ci, d2: dx2 * dx2 + dy2 * dy2 };
+  });
+  order.sort(function (a, b) { return a.d2 - b.d2; });
   var frac = Math.min(1, Q.trees / Math.max(1, cand.length));
-  placedTrees = 0;
-  for (var c = 0; c < cand.length && placedTrees < MAXT; c++) {
-    i = cand[c];
+  placedTrees = 0; grownPlaced = 0;
+  var blobCount = 0, grownCounts = [0, 0, 0, 0, 0, 0];
+  for (var oc = 0; oc < order.length && placedTrees < MAXT; oc++) {
+    i = order[oc].i;
     x = i % n; y = (i / n) | 0;
-    var h1 = latticeHash(x * 3 + c, y * 7, seed ^ 0x5eed);
-    if (h1 > frac) continue;
+    var h1 = latticeHash(x * 3 + oc, y * 7, seed ^ 0x5eed);
     var jx = latticeHash(x, y, seed + 101), jz = latticeHash(x, y, seed + 202);
     var gx = x + (jx - 0.5) * 0.8, gy = y + (jz - 0.5) * 0.8;
-    var s = (0.8 + latticeHash(x, y, seed + 303) * 0.9) * (0.7 + w.vegetation[i] * 0.5);
+    var ts = (0.8 + latticeHash(x, y, seed + 303) * 0.9) * (0.7 + w.vegetation[i] * 0.5);
     dummy.position.set(gx - n / 2, elevAt(gx, gy) - 0.06, gy - n / 2);
     dummy.rotation.set(0, h1 * 6.283, 0);
-    dummy.scale.set(s, s * (0.9 + latticeHash(x, y, seed + 404) * 0.35), s);
+    dummy.scale.set(ts, ts * (0.9 + latticeHash(x, y, seed + 404) * 0.35), ts);
     dummy.updateMatrix();
-    trunks.setMatrixAt(placedTrees, dummy.matrix);
-    crowns.setMatrixAt(placedTrees, dummy.matrix);
     // Crown colour: arid olive -> deep green by the cell's own
     // moisture, jittered per tree by the seeded hash.
     var mo = w.moisture[i], jt = (latticeHash(x, y, seed + 505) - 0.5) * 0.10;
@@ -2072,13 +2118,35 @@ function buildFlora() {
       tmpColor.g = Math.min(1, tmpColor.g);
       tmpColor.b = Math.min(1, tmpColor.b);
     }
-    crowns.setColorAt(placedTrees, tmpColor);
-    placedTrees++;
+    var grownHere = false;
+    if (grownSets.length && order[oc].d2 < grownR * grownR && grownPlaced < grownCapTotal) {
+      var base = mo < 0.36 ? 4 : mo > 0.64 ? 0 : 2; // dry -> stunted pair, wet -> tall pair, else mid pair
+      var arch = base + (latticeHash(x, y, seed + 909) < 0.5 ? 0 : 1);
+      if (grownCounts[arch] < GROWN_ARCH_CAP) {
+        grownSets[arch].branches.setMatrixAt(grownCounts[arch], dummy.matrix);
+        grownSets[arch].canopies.setMatrixAt(grownCounts[arch], dummy.matrix);
+        grownSets[arch].canopies.setColorAt(grownCounts[arch], tmpColor);
+        grownCounts[arch]++; grownPlaced++; grownHere = true;
+      }
+    }
+    if (grownHere) { placedTrees++; continue; }
+    if (h1 > frac) continue;
+    trunks.setMatrixAt(blobCount, dummy.matrix);
+    crowns.setMatrixAt(blobCount, dummy.matrix);
+    crowns.setColorAt(blobCount, tmpColor);
+    blobCount++; placedTrees++;
   }
-  trunks.count = placedTrees; crowns.count = placedTrees;
+  trunks.count = blobCount; crowns.count = blobCount;
   trunks.instanceMatrix.needsUpdate = true;
   crowns.instanceMatrix.needsUpdate = true;
   if (crowns.instanceColor) crowns.instanceColor.needsUpdate = true;
+  for (var gs = 0; gs < grownSets.length; gs++) {
+    grownSets[gs].branches.count = grownCounts[gs];
+    grownSets[gs].canopies.count = grownCounts[gs];
+    grownSets[gs].branches.instanceMatrix.needsUpdate = true;
+    grownSets[gs].canopies.instanceMatrix.needsUpdate = true;
+    if (grownSets[gs].canopies.instanceColor) grownSets[gs].canopies.instanceColor.needsUpdate = true;
+  }
 
   // Rocks where the land is steep: slope from the elevation
   // gradient, sampled with the same hash discipline.
@@ -2116,6 +2184,8 @@ function fullRebuild(now) {
   updateTexture();
   buildWater();
   buildFlora();
+  buildGrass();
+  placeLife();
   builtWorld = W.world;
   builtVersion = W.worldVersion;
   lastBuild = now;
@@ -2208,6 +2278,7 @@ function pickCell(ev) {
 }
 var pointers3 = new Map();
 var lastPinch3 = 0, lastMid3 = null, painting3 = false, downInfo = null;
+var lastTap3 = 0, pendingInspect3 = 0; // touch double-tap reset: a first tap's inspect waits out the double-tap window
 function bindControls() {
   var el = renderer.domElement;
   el.addEventListener('pointerdown', function (ev) {
@@ -2229,7 +2300,7 @@ function bindControls() {
       var dist = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
       var mid = { x: (pts[0].x + pts[1].x) / 2, y: (pts[0].y + pts[1].y) / 2 };
       if (lastPinch3 > 0 && lastMid3) {
-        sphG.r = clamp(sphG.r * (lastPinch3 / dist), 5, 340);
+        sphG.r = clamp(sphG.r * (lastPinch3 / dist), 2.4, 340); // 2.4: the last stretch of pinch is the arrival — ground level, horizon up
         panBy(mid.x - lastMid3.x, mid.y - lastMid3.y);
       }
       lastPinch3 = dist; lastMid3 = mid;
@@ -2239,7 +2310,7 @@ function bindControls() {
     if (!ev.buttons) return;
     if (ev.buttons === 2 || ev.shiftKey) { panBy(dx, dy); return; }
     sphG.th -= dx * 0.0052;
-    sphG.ph = clamp(sphG.ph - dy * 0.0052, 0.10, 1.45);
+    sphG.ph = clamp(sphG.ph - dy * 0.0052, 0.10, 1.52);
   });
   function endP3(ev) {
     var wasTap = pointers3.size === 1 && downInfo && downInfo.moved < 8 && performance.now() - downInfo.t < 350;
@@ -2247,7 +2318,22 @@ function bindControls() {
     if (pointers3.size < 2) { lastPinch3 = 0; lastMid3 = null; }
     if (pointers3.size === 0) {
       if (painting3) { painting3 = false; if (W.saveWorld) W.saveWorld(); }
-      else if (wasTap && W.tool === 'inspect') { var c = pickCell(ev); if (c) W.showInspect(c); }
+      else if (wasTap && W.tool === 'inspect') {
+        var nowT = performance.now();
+        if (nowT - lastTap3 < 420) { // second tap inside the window: reset the view
+          lastTap3 = 0;
+          if (pendingInspect3) { clearTimeout(pendingInspect3); pendingInspect3 = 0; }
+          resetView(false);
+        } else {
+          lastTap3 = nowT;
+          var tapX = ev.clientX, tapY = ev.clientY;
+          if (pendingInspect3) clearTimeout(pendingInspect3);
+          pendingInspect3 = setTimeout(function () {
+            pendingInspect3 = 0;
+            var c = pickCell({ clientX: tapX, clientY: tapY }); if (c) W.showInspect(c);
+          }, 300);
+        }
+      }
       downInfo = null;
     }
   }
@@ -2255,7 +2341,7 @@ function bindControls() {
   el.addEventListener('pointercancel', endP3);
   el.addEventListener('wheel', function (ev) {
     ev.preventDefault();
-    sphG.r = clamp(sphG.r * (ev.deltaY > 0 ? 1.13 : 0.885), 5, 340);
+    sphG.r = clamp(sphG.r * (ev.deltaY > 0 ? 1.13 : 0.885), 2.4, 340);
   }, { passive: false });
   el.addEventListener('dblclick', function () { resetView(false); });
   el.addEventListener('contextmenu', function (ev) { ev.preventDefault(); });
@@ -2306,16 +2392,537 @@ function frame(now) {
   // Never sink into the hillside: the camera stays above the
   // terrain directly beneath it, so descending into a valley
   // and looking up at a ridge works without clipping through.
-  var gY = elevAt(camera.position.x + n / 2, camera.position.z + n / 2) + 1.5;
+  var gY = elevAt(camera.position.x + n / 2, camera.position.z + n / 2) + (sph.r < 14 ? 1.15 : 1.5); // standing eye height once you have arrived
   if (camera.position.y < gY) camera.position.y = gY;
   camera.lookAt(tgt.x, tgt.y + 0.5, tgt.z);
   updateSkyAndSun(now);
+  updateArrival(Math.min(0.1, dt / 1000));
+  maybeRefocusFlora(now);
+  updateLife(Math.min(0.05, dt / 1000), now);
   renderer.render(scene, camera);
   frames++;
   // Quality governor: real frame intervals, hysteresis both ways.
   emaDt = emaDt * 0.95 + dt * 0.05;
   if (now - lastQChange > 3000 && emaDt > 27 && qLevel < QLEVELS.length - 1) { qLevel++; applyQuality(); lastQChange = now; }
   else if (now - lastQChange > 7000 && emaDt < 11.5 && qLevel > 0) { qLevel--; applyQuality(); lastQChange = now; }
+}
+
+
+// ============================================================
+// LIFE-FIRST PASS (Dec 22, 2026 — Spec Addendum B)
+// George: "I want to be able to zoom in enough and see life
+// happening. Not just a world spinning and the sun on and off
+// like a strobe light." So: the day slowed in the shell; here —
+// the arrival (the last stretch of zoom becomes standing in a
+// place), trees GROWN from rules and shaped by their own cell's
+// fields instead of blob crowns, grass that only exists where
+// you are standing, birds on the dawn/dusk rhythm, and a small
+// grazing herd that notices you arrive. Everything below only
+// READS the sim fields, like the rest of this module; every
+// jitter comes from the seeded hash / RNG — no unseeded RNG.
+// ============================================================
+
+var swayUniform = { value: 0 };   // shared wind clock for canopy + grass shaders
+var arrivalF = 0;                 // 0 orbiting an object · 1 standing in a place (smoothed)
+var floraFocus = { x: 0, z: 0, band: -1 }; // world coords the flora/grass LOD is built around
+var lastFocusBuild = 0;
+var lifeT = 0;                    // the living layer's own clock (real seconds, activity-scaled by the sun)
+var lifeRng = new RNG(987654321); // render-side only; reseeded per world in placeLife()
+
+function focusBand() { return sph.r < 18 ? 0 : sph.r < 70 ? 1 : 2; }
+
+function updateArrival(dtSec) {
+  var rF = clamp((26 - sph.r) / 20, 0, 1);        // close in…
+  var phF = clamp((sph.ph - 1.02) / 0.38, 0, 1); // …and looking outward, horizon up
+  var goal = rF * phF;
+  arrivalF += (goal - arrivalF) * Math.min(1, dtSec * 3.2 + 0.03);
+  if (grassMesh) grassMesh.visible = arrivalF > 0.03;
+}
+
+// The flora LOD follows the camera's focus, but only rebuilds
+// once the view has moved on — never mid-gesture, never per frame.
+function maybeRefocusFlora(now) {
+  if (!trunks) return;
+  var d = Math.hypot(tgtG.x - floraFocus.x, tgtG.z - floraFocus.z);
+  if ((d > 9 || focusBand() !== floraFocus.band) && now - lastFocusBuild > 900) {
+    lastFocusBuild = now;
+    buildFlora();
+    buildGrass();
+  }
+}
+
+// ---------- wind sway (vertex shader, amplitude by height in the crown) ----------
+function addSway(mat, amp) {
+  mat.onBeforeCompile = function (shader) {
+    shader.uniforms.uTime = swayUniform;
+    shader.vertexShader = 'uniform float uTime;\n' + shader.vertexShader.replace(
+      '#include <begin_vertex>',
+      ['#include <begin_vertex>',
+       '#ifdef USE_INSTANCING',
+       '  vec4 emIp = instanceMatrix * vec4(0.0, 0.0, 0.0, 1.0);',
+       '  float emPh = emIp.x * 1.7 + emIp.z * 2.3;',
+       '  float emAmt = smoothstep(0.4, 3.4, transformed.y) * ' + amp.toFixed(3) + ';',
+       '  transformed.x += sin(uTime * 1.4 + emPh) * emAmt;',
+       '  transformed.z += cos(uTime * 1.13 + emPh * 1.31) * emAmt * 0.7;',
+       '#endif'].join('\n'));
+  };
+  mat.customProgramCacheKey = function () { return 'em-sway'; };
+}
+function addGrassSway(mat) {
+  mat.onBeforeCompile = function (shader) {
+    shader.uniforms.uTime = swayUniform;
+    shader.vertexShader = 'uniform float uTime;\n' + shader.vertexShader.replace(
+      '#include <begin_vertex>',
+      ['#include <begin_vertex>',
+       '#ifdef USE_INSTANCING',
+       '  vec4 emIp = instanceMatrix * vec4(0.0, 0.0, 0.0, 1.0);',
+       '  float emBend = pow(clamp(transformed.y / 0.62, 0.0, 1.0), 2.0);',
+       '  float emWave = sin(uTime * 1.9 + emIp.x * 0.55 + emIp.z * 0.34) + 0.5 * sin(uTime * 3.1 + emIp.z * 0.8);',
+       '  transformed.x += emWave * 0.055 * emBend;',
+       '  transformed.z += emWave * 0.03 * emBend;',
+       '#endif'].join('\n'));
+  };
+  mat.customProgramCacheKey = function () { return 'em-sway-grass'; };
+}
+
+// ---------- grown trees: L-system-style branching, merged to one geometry per archetype ----------
+// Six archetypes: wet-tall, mid, and dry-stunted pairs. The RULES
+// differ (length, spread, tip size); which pair a tree wears is
+// decided per cell in buildFlora from that cell's moisture and
+// elevation, and the instance scale carries the cell's vigour —
+// so a tree on a dry ridge is grown stunted and wide, and its
+// sibling in the wet valley tall, from the same engine.
+var GROWN_ARCH = [
+  { seed: 1101, len0: 1.30, rad0: 0.150, depth: 3, kids0: 3, spread: 0.40, tipR: 0.95 },
+  { seed: 1207, len0: 1.22, rad0: 0.145, depth: 3, kids0: 3, spread: 0.46, tipR: 0.90 },
+  { seed: 1313, len0: 1.12, rad0: 0.135, depth: 3, kids0: 3, spread: 0.52, tipR: 0.85 },
+  { seed: 1421, len0: 1.05, rad0: 0.130, depth: 3, kids0: 2, spread: 0.56, tipR: 0.80 },
+  { seed: 1531, len0: 0.78, rad0: 0.175, depth: 3, kids0: 3, spread: 0.74, tipR: 0.62 },
+  { seed: 1643, len0: 0.72, rad0: 0.185, depth: 3, kids0: 2, spread: 0.80, tipR: 0.58 }
+];
+var GROWN_ARCH_CAP = 850;
+var grownSets = [], grownPlaced = 0;
+var grownBranchMat = null, grownCanopyMat = null;
+
+function mergeParts(parts) {
+  var pc = 0, k;
+  for (k = 0; k < parts.length; k++) pc += parts[k].attributes.position.count;
+  var pos = new Float32Array(pc * 3), nor = new Float32Array(pc * 3), uv = new Float32Array(pc * 2);
+  var o3 = 0, o2 = 0;
+  for (k = 0; k < parts.length; k++) {
+    var g = parts[k];
+    pos.set(g.attributes.position.array, o3);
+    nor.set(g.attributes.normal.array, o3);
+    if (g.attributes.uv) uv.set(g.attributes.uv.array, o2);
+    o3 += g.attributes.position.count * 3;
+    o2 += g.attributes.position.count * 2;
+  }
+  var geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+  geo.setAttribute('normal', new THREE.BufferAttribute(nor, 3));
+  geo.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
+  return geo;
+}
+
+var _segQ = null, _up = null;
+function segGeo(p0, p1, r0, r1) {
+  var dir = new THREE.Vector3().subVectors(p1, p0);
+  var len = dir.length();
+  var g = new THREE.CylinderGeometry(r1, r0, len, 5, 1, true);
+  g.translate(0, len / 2, 0);
+  if (!_segQ) { _segQ = new THREE.Quaternion(); _up = new THREE.Vector3(0, 1, 0); }
+  _segQ.setFromUnitVectors(_up, dir.normalize());
+  g.applyQuaternion(_segQ);
+  g.translate(p0.x, p0.y, p0.z);
+  return g.toNonIndexed();
+}
+
+function growTreeGeo(P) {
+  var rng = new RNG(P.seed >>> 0 || 1);
+  var branchParts = [], tips = [];
+  function grow(p, dir, len, rad, depth) {
+    var end = p.clone().addScaledVector(dir, len);
+    branchParts.push(segGeo(p, end, rad, rad * 0.62));
+    if (depth >= P.depth || len < 0.30) { tips.push({ p: end, r: Math.max(0.30, len * P.tipR) }); return; }
+    if (depth >= 2 && rng.next() < 0.45) tips.push({ p: end, r: Math.max(0.26, len * P.tipR * 0.8) });
+    var kids = depth === 0 ? P.kids0 : (rng.next() < 0.72 ? 2 : 3);
+    var axis = Math.abs(dir.y) > 0.9 ? new THREE.Vector3(1, 0, 0) : new THREE.Vector3(0, 1, 0);
+    var u = new THREE.Vector3().crossVectors(dir, axis).normalize();
+    var v = new THREE.Vector3().crossVectors(dir, u).normalize();
+    for (var k = 0; k < kids; k++) {
+      var t = k / kids * Math.PI * 2 + rng.next() * 0.9;
+      var a = P.spread * (0.72 + rng.next() * 0.55);
+      var nd = dir.clone().multiplyScalar(Math.cos(a))
+        .addScaledVector(u, Math.sin(a) * Math.cos(t))
+        .addScaledVector(v, Math.sin(a) * Math.sin(t));
+      nd.y += 0.10; // branches reach a little for the light
+      nd.normalize();
+      grow(end, nd, len * (0.66 + rng.next() * 0.15), rad * 0.62, depth + 1);
+    }
+  }
+  var tilt = new THREE.Vector3((rng.next() - 0.5) * 0.14, 1, (rng.next() - 0.5) * 0.14).normalize();
+  grow(new THREE.Vector3(0, -0.1, 0), tilt, P.len0, P.rad0, 0);
+  var canopyParts = tips.map(function (tp) {
+    var g = new THREE.IcosahedronGeometry(tp.r, 0);
+    g.scale(1, 0.78, 1);
+    g.translate(tp.p.x, tp.p.y, tp.p.z);
+    return g;
+  });
+  return { branches: mergeParts(branchParts), canopy: mergeParts(canopyParts) };
+}
+
+// ---------- grass at ground level: coded blades around where you stand ----------
+var grassMesh = null, grassMat = null, grassCount = 0;
+var GRASS_MAX = 4200, GRASS_R = 15;
+
+function bladeClusterGeo() {
+  var pos = [], nor = [], uvA = [];
+  var rng = new RNG(4242);
+  function tri(ax, ay, az, bx, by, bz, cx, cy, cz, v) {
+    pos.push(ax, ay, az, bx, by, bz, cx, cy, cz);
+    for (var q = 0; q < 3; q++) { nor.push(0, 1, 0); uvA.push(0, v); }
+  }
+  for (var b = 0; b < 7; b++) {
+    var a = rng.next() * Math.PI * 2, rr = rng.next() * 0.17;
+    var bx = Math.cos(a) * rr, bz = Math.sin(a) * rr;
+    var h = 0.38 + rng.next() * 0.30, hw = 0.030 + rng.next() * 0.022;
+    var lean = (0.10 + rng.next() * 0.18) * h, la = rng.next() * Math.PI * 2;
+    var lx = Math.cos(la) * lean, lz = Math.sin(la) * lean;
+    var px = Math.cos(a + Math.PI / 2) * hw, pz = Math.sin(a + Math.PI / 2) * hw;
+    var mx = bx + lx * 0.55, mz = bz + lz * 0.55, mh = h * 0.58;
+    var tx = bx + lx, tz = bz + lz;
+    tri(bx - px, 0, bz - pz, bx + px, 0, bz + pz, mx + px * 0.45, mh, mz + pz * 0.45, 0.5);
+    tri(bx - px, 0, bz - pz, mx + px * 0.45, mh, mz + pz * 0.45, mx - px * 0.45, mh, mz - pz * 0.45, 0.5);
+    tri(mx - px * 0.45, mh, mz - pz * 0.45, mx + px * 0.45, mh, mz + pz * 0.45, tx, h, tz, 1);
+  }
+  var geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(pos), 3));
+  geo.setAttribute('normal', new THREE.BufferAttribute(new Float32Array(nor), 3));
+  geo.setAttribute('uv', new THREE.BufferAttribute(new Float32Array(uvA), 2));
+  return geo;
+}
+
+function buildGrass() {
+  if (!grassMesh || !dummy) return;
+  var w = W.world, n = w.size;
+  var fx = floraFocus.x + n / 2, fz = floraFocus.z + n / 2;
+  var x0 = Math.max(1, Math.floor(fx - GRASS_R)), x1 = Math.min(n - 2, Math.ceil(fx + GRASS_R));
+  var y0 = Math.max(1, Math.floor(fz - GRASS_R)), y1 = Math.min(n - 2, Math.ceil(fz + GRASS_R));
+  var count = 0;
+  for (var y = y0; y <= y1 && count < GRASS_MAX; y++) for (var x = x0; x <= x1 && count < GRASS_MAX; x++) {
+    var i = y * n + x;
+    if (w.waterDepth[i] > 0.04 || w.elevation[i] < 0.35 || w.snowIce[i] > 0.25) continue;
+    var dens = (w.vegType[i] === 2 ? w.vegetation[i] * 0.35 : w.vegetation[i]) * clamp(w.moisture[i] * 1.7, 0.12, 1);
+    if (dens < 0.06) continue;
+    var per = Math.floor(dens * 7.2);
+    for (var k = 0; k < per && count < GRASS_MAX; k++) {
+      var gate = latticeHash(x * 13 + k * 131, y * 7, w.seed ^ 0x67a55);
+      if (gate > dens + 0.30) continue;
+      var gx = x + (latticeHash(x * 7 + k * 131, y * 3, w.seed ^ 0x67a55) - 0.5) * 0.92;
+      var gy = y + (latticeHash(x * 3, y * 7 + k * 137, w.seed ^ 0x67a55) - 0.5) * 0.92;
+      dummy.position.set(gx - n / 2, elevAt(gx, gy) - 0.03, gy - n / 2);
+      dummy.rotation.set(0, gate * 6.283, 0);
+      var sc = 0.75 + latticeHash(x + k, y, w.seed + 717) * 0.65;
+      dummy.scale.set(sc, sc * (0.85 + latticeHash(x, y + k, w.seed + 818) * 0.5), sc);
+      dummy.updateMatrix();
+      grassMesh.setMatrixAt(count, dummy.matrix);
+      var mo = w.moisture[i], jt = (latticeHash(x, y, w.seed + 919) - 0.5) * 0.09;
+      tmpColor.setRGB(
+        clamp(lerp(0.52, 0.15, mo) + jt, 0, 1),
+        clamp(lerp(0.46, 0.40, mo) + jt, 0, 1),
+        clamp(lerp(0.18, 0.10, mo) + jt * 0.5, 0, 1),
+        THREE.SRGBColorSpace);
+      grassMesh.setColorAt(count, tmpColor);
+      count++;
+    }
+  }
+  grassMesh.count = count; grassCount = count;
+  grassMesh.instanceMatrix.needsUpdate = true;
+  if (grassMesh.instanceColor) grassMesh.instanceColor.needsUpdate = true;
+}
+
+// ---------- the activity rhythm: life keeps the sun's hours ----------
+function birdActivity(ch) {
+  var dawn = Math.exp(-Math.pow(ch - 7.0, 2) / 1.7);
+  var dusk = Math.exp(-Math.pow(ch - 18.3, 2) / 1.7);
+  var day = clamp(Math.sin((ch - 6) / 12 * Math.PI), 0, 1);
+  return clamp(day * 0.22 + Math.max(dawn, dusk), 0, 1); // busy at dawn/dusk, a lull at noon, gone at night
+}
+function herdActivity(ch) {
+  var dawn = Math.exp(-Math.pow(ch - 7.3, 2) / 2.6);
+  var dusk = Math.exp(-Math.pow(ch - 18.0, 2) / 2.6);
+  var day = clamp(Math.sin((ch - 6) / 12 * Math.PI), 0, 1);
+  return clamp(0.10 + day * 0.35 + Math.max(dawn, dusk) * 0.75, 0, 1); // grazes on, slower at noon, near-still at night
+}
+
+// ---------- birds: silhouettes on coded flight ----------
+var birdGroup = null, birds = [], birdSpots = [];
+
+function buildBirds() {
+  birdGroup = new THREE.Group();
+  var wingGeo = new THREE.BufferGeometry();
+  wingGeo.setAttribute('position', new THREE.BufferAttribute(new Float32Array([
+    0, 0, 0.24,  0, 0, -0.22,  -1.05, 0.03, -0.08
+  ]), 3));
+  wingGeo.computeVertexNormals();
+  var bodyGeo = new THREE.CapsuleGeometry(0.055, 0.34, 2, 6);
+  bodyGeo.rotateX(Math.PI / 2);
+  var mat = new THREE.MeshBasicMaterial({ color: 0x232a2c, side: THREE.DoubleSide });
+  for (var k = 0; k < 14; k++) {
+    var g = new THREE.Group();
+    var wl = new THREE.Mesh(wingGeo, mat);
+    var wr = new THREE.Mesh(wingGeo, mat); wr.scale.x = -1;
+    var bd = new THREE.Mesh(bodyGeo, mat);
+    g.add(wl); g.add(wr); g.add(bd);
+    g.scale.setScalar(1.5);
+    birdGroup.add(g);
+    var cross = (k % 3 === 2);
+    birds.push({
+      g: g, wl: wl, wr: wr, mode: cross ? 'cross' : 'thermal',
+      cx: 0, cz: 0, alt: 18 + (k % 5) * 2.5, r: 7 + (k % 4) * 2.6,
+      ang: k * 1.71, angVel: (k % 2 ? -1 : 1) * (0.14 + (k % 3) * 0.03),
+      x: (k % 7 - 3) * 14, z: (k % 5 - 2) * 16, y: 20,
+      vx: k % 2 ? 1 : -1, vz: (k % 3 - 1) * 0.35, heading: 0, phase: k * 1.37
+    });
+  }
+}
+
+function updateBirds(dt, act) {
+  if (!birdGroup) return;
+  var vis = act > 0.03 && birdSpots.length > 0;
+  birdGroup.visible = vis;
+  if (!vis) return;
+  var n = W.world.size;
+  for (var k = 0; k < birds.length; k++) {
+    var b = birds[k], sp = 0.35 + act * 0.9;
+    if (b.mode === 'thermal') {
+      b.ang += dt * b.angVel * sp;
+      b.x = b.cx + Math.cos(b.ang) * b.r;
+      b.z = b.cz + Math.sin(b.ang) * b.r;
+      b.y = b.alt + Math.sin(lifeT * 0.25 + b.phase) * 1.7;
+      var sg = Math.sign(b.angVel);
+      b.heading = Math.atan2(-Math.sin(b.ang) * sg, Math.cos(b.ang) * sg);
+    } else {
+      b.x += b.vx * dt * sp * 6.5;
+      b.z += b.vz * dt * sp * 6.5;
+      b.y = b.alt + Math.sin(lifeT * 0.5 + b.phase) * 1.1;
+      b.heading = Math.atan2(b.vx, b.vz);
+      if (b.x < -n * 0.8 || b.x > n * 0.8 || b.z < -n * 0.8 || b.z > n * 0.8) {
+        b.x = -Math.sign(b.vx) * n * 0.78;
+        b.z = (lifeRng.next() - 0.5) * n * 1.1;
+        b.alt = 15 + lifeRng.next() * 13;
+      }
+    }
+    var glide = 0.35 + 0.65 * (0.5 + 0.5 * Math.sin(lifeT * 0.37 + b.phase * 2.1));
+    var flap = Math.sin(lifeT * (2.5 + act * 6.5) + b.phase * 3.7) * (0.15 + act * 0.6) * glide;
+    b.wl.rotation.z = flap; b.wr.rotation.z = -flap;
+    b.g.position.set(b.x, b.y, b.z);
+    b.g.rotation.y = b.heading;
+  }
+}
+
+// ---------- the herd: simple bodies, coded gait, and the startle ----------
+// States: graze (heads down, wandering the meadow) -> alert
+// (heads up, frozen, watching you) -> flee (a short trot away)
+// -> alert -> graze. The settle is 3 seconds, inside George's
+// 2-4 s cap: being noticed costs a moment, never a punishment.
+var herdGroup = null;
+var herd = { animals: [], home: null, wx: 0, wz: 0, state: 'graze', settle: 0, fleeT: 0, prevCamD: 1e9 };
+var herdMat = null, herdDarkMat = null;
+
+function buildHerd() {
+  herdGroup = new THREE.Group();
+  herdMat = new THREE.MeshStandardMaterial({ color: 0x8a6b4a, roughness: 1 });
+  herdDarkMat = new THREE.MeshStandardMaterial({ color: 0x6b4f35, roughness: 1 });
+  var bodyGeo = new THREE.CapsuleGeometry(0.34, 0.80, 3, 8);
+  bodyGeo.rotateZ(Math.PI / 2); // the capsule's axis becomes the animal's forward (+x)
+  var neckGeo = new THREE.BoxGeometry(0.40, 0.15, 0.15); neckGeo.translate(0.18, -0.07, 0);
+  var headGeo = new THREE.BoxGeometry(0.32, 0.21, 0.19); headGeo.translate(0.46, -0.22, 0);
+  var legGeo = new THREE.CylinderGeometry(0.046, 0.034, 0.80, 5); legGeo.translate(0, -0.40, 0);
+  var legPos = [[0.33, 0.17], [0.33, -0.17], [-0.33, 0.17], [-0.33, -0.17]];
+  var legOff = [0, Math.PI, Math.PI, 0]; // diagonal pairs swing together
+  for (var k = 0; k < 7; k++) {
+    var g = new THREE.Group();
+    var body = new THREE.Group(); body.position.y = 0.82;
+    var bm = new THREE.Mesh(bodyGeo, herdMat); bm.castShadow = true;
+    body.add(bm);
+    var head = new THREE.Group(); head.position.set(0.50, 0.15, 0);
+    var nk = new THREE.Mesh(neckGeo, herdMat);
+    var hd = new THREE.Mesh(headGeo, herdDarkMat); hd.castShadow = true;
+    head.add(nk); head.add(hd);
+    body.add(head);
+    var legs = [];
+    for (var li = 0; li < 4; li++) {
+      var lp = new THREE.Group(); lp.position.set(legPos[li][0], -0.05, legPos[li][1]);
+      var lm = new THREE.Mesh(legGeo, herdDarkMat);
+      lp.add(lm); body.add(lp); legs.push(lp);
+    }
+    g.add(body);
+    herdGroup.add(g);
+    herd.animals.push({
+      g: g, body: body, head: head, legs: legs, legOff: legOff,
+      x: 0, z: 0, heading: 0, phase: k * 1.13, amp: 0,
+      mode: 'graze', timer: 3 + k, tx: 0, tz: 0, fx: 0, fz: 0, headCur: -0.9
+    });
+  }
+}
+
+function cellWet(cx, cy) {
+  var w = W.world, n = w.size;
+  var x = clamp(Math.round(cx), 0, n - 1), y = clamp(Math.round(cy), 0, n - 1);
+  var i = y * n + x;
+  return w.waterDepth[i] > 0.06 || w.elevation[i] < 0.05;
+}
+
+function placeLife() {
+  if (!herdGroup) return;
+  var w = W.world, n = w.size;
+  lifeRng = new RNG((w.seed ^ 0x11fe5) >>> 0);
+  // The herd's meadow: strong grass, gentle ground, water within
+  // a short walk — chosen from the fields, not placed by hand.
+  var best = -1, bestScore = -1;
+  for (var y = 3; y < n - 3; y += 2) for (var x = 3; x < n - 3; x += 2) {
+    var i = y * n + x;
+    if (w.vegType[i] !== 1 || w.vegetation[i] < 0.5 || w.elevation[i] < 0.6 || w.elevation[i] > 16 || w.waterDepth[i] > 0.04) continue;
+    var nearWater = false;
+    for (var wy = y - 13; wy <= y + 13 && !nearWater; wy += 3) for (var wx = x - 13; wx <= x + 13; wx += 3) {
+      if (wx < 0 || wy < 0 || wx >= n || wy >= n) continue;
+      var wi = wy * n + wx;
+      if (w.waterDepth[wi] > 0.3 || (w.elevation[wi] < 0 && w.waterDepth[wi] > 0.05)) { nearWater = true; break; }
+    }
+    if (!nearWater) continue;
+    var dc = Math.hypot(x - n / 2, y - n / 2) / n;
+    var score = w.vegetation[i] + w.moisture[i] * 0.6 - dc * 0.35;
+    if (score > bestScore) { bestScore = score; best = i; }
+  }
+  if (best < 0) { herd.home = null; herdGroup.visible = false; }
+  else {
+    herd.home = { x: best % n, y: (best / n) | 0 };
+    herd.wx = herd.home.x - n / 2; herd.wz = herd.home.y - n / 2;
+    herdGroup.visible = true;
+    herd.state = 'graze'; herd.settle = 0; herd.prevCamD = 1e9;
+    for (var k = 0; k < herd.animals.length; k++) {
+      var a = herd.animals[k];
+      var ang = k / herd.animals.length * Math.PI * 2 + lifeRng.next() * 0.8;
+      var rad = 1.6 + lifeRng.next() * 3.6;
+      a.x = herd.wx + Math.cos(ang) * rad; a.z = herd.wz + Math.sin(ang) * rad;
+      a.heading = lifeRng.next() * Math.PI * 2;
+      a.mode = 'graze'; a.timer = 2 + lifeRng.next() * 6; a.amp = 0;
+      a.tx = a.x; a.tz = a.z;
+    }
+  }
+  // Bird thermals: three high land spots, found by the seeded hash.
+  birdSpots = [];
+  for (var s2 = 0; s2 < 24 && birdSpots.length < 3; s2++) {
+    var bx = 8 + Math.floor(latticeHash(s2, 7, w.seed ^ 0xb1d5) * (n - 16));
+    var by = 8 + Math.floor(latticeHash(3, s2, w.seed ^ 0xb1d5) * (n - 16));
+    if (w.elevation[by * n + bx] > 1.5) birdSpots.push({ x: bx - n / 2, z: by - n / 2, alt: elevAt(bx, by) + 13 + (s2 % 5) });
+  }
+  for (var b2 = 0; b2 < birds.length; b2++) {
+    var b = birds[b2];
+    if (b.mode === 'thermal' && birdSpots.length) {
+      var sp2 = birdSpots[b2 % birdSpots.length];
+      b.cx = sp2.x; b.cz = sp2.z; b.alt = sp2.alt;
+    }
+  }
+}
+
+function startFlee() {
+  var n = W.world.size;
+  var dx = herd.wx - camera.position.x, dz = herd.wz - camera.position.z;
+  var d = Math.hypot(dx, dz) || 1;
+  var tx = herd.wx + dx / d * 15, tz = herd.wz + dz / d * 15;
+  for (var k = 0; k < herd.animals.length; k++) {
+    var a = herd.animals[k];
+    a.fx = clamp(tx + (a.x - herd.wx), -n * 0.46, n * 0.46);
+    a.fz = clamp(tz + (a.z - herd.wz), -n * 0.46, n * 0.46);
+  }
+  herd.wx = clamp(tx, -n * 0.46, n * 0.46); herd.wz = clamp(tz, -n * 0.46, n * 0.46);
+  herd.state = 'flee'; herd.fleeT = 0;
+}
+
+function updateHerd(dt, act) {
+  if (!herdGroup || !herd.home) return;
+  var n = W.world.size;
+  var camD = Math.hypot(camera.position.x - herd.wx, camera.position.z - herd.wz);
+  var closing = (herd.prevCamD - camD) / Math.max(dt, 0.001);
+  if (herd.state === 'graze') {
+    if (arrivalF > 0.45 && camD < 30 && (closing > 0.8 || (camD < 13 && arrivalF > 0.6))) { herd.state = 'alert'; herd.settle = 0; }
+  } else if (herd.state === 'alert') {
+    if (arrivalF > 0.45 && camD < 11) startFlee();
+    else if (closing > 0.8 && camD < 30) herd.settle = 0;
+    else { herd.settle += dt; if (herd.settle > 3) herd.state = 'graze'; }
+  } else if (herd.state === 'flee') {
+    herd.fleeT += dt;
+    var arrived = true;
+    for (var q = 0; q < herd.animals.length; q++) {
+      var qa = herd.animals[q];
+      if (Math.hypot(qa.fx - qa.x, qa.fz - qa.z) > 0.8) { arrived = false; break; }
+    }
+    if (arrived || herd.fleeT > 4.5) { herd.state = 'alert'; herd.settle = 1.4; } // the rest of the settle is short too
+  }
+  herd.prevCamD = camD;
+
+  for (var k = 0; k < herd.animals.length; k++) {
+    var a = herd.animals[k];
+    var spd = 0, tx = 0, tz = 0, hasTarget = false;
+    if (herd.state === 'flee') { tx = a.fx; tz = a.fz; spd = 3.1; hasTarget = true; }
+    else if (herd.state === 'graze') {
+      a.timer -= dt * (0.35 + act * 0.85);
+      if (a.mode === 'graze' && a.timer <= 0) {
+        a.tx = herd.wx + (lifeRng.next() - 0.5) * 13;
+        a.tz = herd.wz + (lifeRng.next() - 0.5) * 13;
+        a.mode = 'walk'; a.timer = 7 + lifeRng.next() * 8;
+      } else if (a.mode === 'walk') {
+        tx = a.tx; tz = a.tz; spd = 0.62 * (0.35 + act); hasTarget = true;
+        if (Math.hypot(tx - a.x, tz - a.z) < 0.4 || a.timer <= 0) { a.mode = 'graze'; a.timer = 4 + lifeRng.next() * 7; hasTarget = false; }
+      }
+    }
+    var moving = 0;
+    if (hasTarget && spd > 0) {
+      var dx = tx - a.x, dz = tz - a.z, d = Math.hypot(dx, dz);
+      if (d > 0.25) {
+        var want = Math.atan2(-dz, dx);
+        var dh = want - a.heading;
+        while (dh > Math.PI) dh -= Math.PI * 2;
+        while (dh < -Math.PI) dh += Math.PI * 2;
+        a.heading += dh * Math.min(1, dt * 4);
+        var step = Math.min(d, spd * dt);
+        var nx = a.x + Math.cos(a.heading) * step, nz = a.z - Math.sin(a.heading) * step;
+        if (!cellWet(nx + n / 2, nz + n / 2)) { a.x = nx; a.z = nz; moving = spd; }
+        else if (!cellWet(a.x + n / 2, nz + n / 2)) { a.z = nz; moving = spd * 0.6; }
+      }
+    }
+    a.phase += dt * (moving > 0 ? 3.4 + moving * 2.6 : 0);
+    var ampTgt = moving > 0 ? clamp(moving * 0.22, 0.15, 0.62) : 0;
+    a.amp += (ampTgt - a.amp) * Math.min(1, dt * 6);
+    for (var li = 0; li < 4; li++) a.legs[li].rotation.z = Math.sin(a.phase + a.legOff[li]) * a.amp;
+    var headTgt;
+    if (herd.state === 'alert') headTgt = 0.12;
+    else if (herd.state === 'flee') headTgt = -0.05;
+    else if (a.mode === 'walk') headTgt = -0.25;
+    else headTgt = -0.92 + Math.sin(lifeT * 0.6 + a.phase * 0.35) * 0.07; // grazing, with a slow nod
+    a.headCur += (headTgt - a.headCur) * Math.min(1, dt * (herd.state === 'alert' ? 10 : 3.5)); // heads snap UP, lower slowly
+    a.head.rotation.z = a.headCur;
+    var gy = elevAt(a.x + n / 2, a.z + n / 2);
+    a.g.position.set(a.x, gy, a.z);
+    a.g.rotation.y = a.heading;
+    var fwX = Math.cos(a.heading), fwZ = -Math.sin(a.heading);
+    var e1 = elevAt(a.x + fwX * 0.55 + n / 2, a.z + fwZ * 0.55 + n / 2);
+    var e0 = elevAt(a.x - fwX * 0.55 + n / 2, a.z - fwZ * 0.55 + n / 2);
+    a.body.rotation.z = clamp(Math.atan2(e1 - e0, 1.1), -0.3, 0.3);
+    a.body.position.y = 0.82 + (a.amp > 0.02 ? Math.abs(Math.sin(a.phase)) * 0.05 * (a.amp / 0.4) : 0);
+  }
+}
+
+function buildLifeMeshes() { buildBirds(); buildHerd(); }
+
+function updateLife(dt, now) {
+  lifeT += dt;
+  swayUniform.value = now * 0.001;
+  var ch = W.continuousHour();
+  updateBirds(dt, birdActivity(ch));
+  updateHerd(dt, herdActivity(ch));
 }
 
 // ---------- boot probe (headless verification hook) ----------
@@ -2330,7 +2937,9 @@ function probe() {
     sum += px[0] + px[1] + px[2];
   }
   return { distinct: colors.size, mean: sum / (256 * 3), frames: frames, qLevel: qLevel, trees: placedTrees, rocks: placedRocks,
-           photo: photoReady, photoApplied: photoApplied, photoTex: photoTex ? Object.keys(photoTex).length : 0 };
+           photo: photoReady, photoApplied: photoApplied, photoTex: photoTex ? Object.keys(photoTex).length : 0,
+           grown: grownPlaced, grass: grassCount, herd: herd.state, herdHome: !!herd.home, birds: birds.length,
+           arrival: Math.round(arrivalF * 100) / 100, sunHold: !!W.sunHold, speed: W.speed };
 }
 
 // ---------- init ----------
@@ -2482,6 +3091,41 @@ function init() {
   rocksMesh.frustumCulled = false;
   scene.add(rocksMesh);
 
+  // Life-first flora (Addendum B): six grown-tree archetypes
+  // (wet / mid / dry pairs), each a branches mesh in bark and a
+  // canopy mesh in the canopy photograph, sharing instance
+  // matrices. Geometry is grown once here from fixed seeds; which
+  // archetype a tree wears comes from its own cell's moisture.
+  grownBranchMat = new THREE.MeshStandardMaterial({ color: 0x6e4a2c, roughness: 1 });
+  grownCanopyMat = new THREE.MeshStandardMaterial({ roughness: 1 });
+  addSway(grownCanopyMat, 0.05);
+  addSway(crownMat, 0.055);
+  grownSets = GROWN_ARCH.map(function (P) {
+    var g = growTreeGeo(P);
+    var br = new THREE.InstancedMesh(g.branches, grownBranchMat, GROWN_ARCH_CAP);
+    var ca = new THREE.InstancedMesh(g.canopy, grownCanopyMat, GROWN_ARCH_CAP);
+    br.castShadow = true; ca.castShadow = true;
+    br.frustumCulled = false; ca.frustumCulled = false;
+    br.count = 0; ca.count = 0;
+    scene.add(br); scene.add(ca);
+    return { branches: br, canopies: ca };
+  });
+
+  // Ground-level grass: one instanced cluster mesh, refilled
+  // around the camera focus by buildGrass, visible on arrival.
+  grassMat = new THREE.MeshStandardMaterial({ roughness: 1, side: THREE.DoubleSide });
+  addGrassSway(grassMat);
+  grassMesh = new THREE.InstancedMesh(bladeClusterGeo(), grassMat, GRASS_MAX);
+  grassMesh.receiveShadow = true;
+  grassMesh.frustumCulled = false;
+  grassMesh.count = 0;
+  grassMesh.visible = false;
+  scene.add(grassMesh);
+
+  buildLifeMeshes();
+  scene.add(birdGroup);
+  scene.add(herdGroup);
+
   raycaster = new THREE.Raycaster();
   ndc = new THREE.Vector2();
   bindControls();
@@ -2502,6 +3146,9 @@ try {
   W.__em3d = {
     frame: frame,
     resetView: function () { resetView(false); },
+    goGround: function () { // stand in the herd's meadow, for headless checks
+      if (herd.home) { tgtG.set(herd.wx + 7, 0, herd.wz + 5); sphG.r = 8; sphG.ph = 1.38; sphG.th = 2.2; }
+    },
     probe: probe,
     get ready() { return ready; },
     get frames() { return frames; }

@@ -1340,7 +1340,11 @@ function refreshHud() {
   var season = SEASONS[Math.floor(doy / 30.4) % 12];
   ageLine.textContent = 'Year ' + yr + ' · Day ' + (doy + 1) + ' · ' + season;
   seedLine.textContent = seedCode(world) + ' · ' + (world.mode === 'continent' ? 'generated continent' : 'blank canvas');
-  var h = hourOfDay(world);
+  // The label names the light you are actually looking at:
+  // with the light held, that is the held hour, not the world
+  // clock still ticking underneath it (Copilot audit fix,
+  // Dec 22, 2026 — the label could reach "night" over dawn light).
+  var h = sunHold ? continuousHour() : hourOfDay(world);
   var phase = h < 5 ? 'deep night' : h < 7 ? 'dawn' : h < 11 ? 'morning' : h < 14 ? 'midday' : h < 17 ? 'afternoon' : h < 19.5 ? 'dusk' : h < 21 ? 'evening' : 'night';
   clockRead.textContent = sunHold ? 'light held · ' + phase + ' stays'
     : speed === 0 ? 'paused · ' + phase
@@ -1697,6 +1701,21 @@ function elevAt(gx, gy) { // bilinear elevation, in world units
   var i = y0 * n + x0;
   var a = e[i], b = e[i + 1], c = e[i + n], d = e[i + n + 1];
   return (a + (b - a) * fx + (c - a) * fy + (a - b - c + d) * fx * fy) * VSCALE;
+}
+
+function waterSurfAt(gx, gy) { // highest nearby water surface, world units; -Infinity when dry
+  var w = W.world, n = w.size, e = w.elevation, wd = w.waterDepth;
+  gx = clamp(gx, 0, n - 1.001); gy = clamp(gy, 0, n - 1.001);
+  var x0 = Math.floor(gx), y0 = Math.floor(gy), m = -Infinity;
+  for (var j = 0; j <= 1; j++) for (var i2 = 0; i2 <= 1; i2++) {
+    var idx = (y0 + j) * n + (x0 + i2);
+    if (wd[idx] > 0.05) { var s = (e[idx] + wd[idx]) * VSCALE + 0.04; if (s > m) m = s; }
+  }
+  return m;
+}
+function groundAt(gx, gy) { // the surface a camera must clear: the terrain, or the water lying on it
+  var t = elevAt(gx, gy), s = waterSurfAt(gx, gy);
+  return s > t ? s : t;
 }
 
 // ============================================================
@@ -2185,7 +2204,14 @@ function fullRebuild(now) {
   buildWater();
   buildFlora();
   buildGrass();
-  placeLife();
+  // Life is placed ONCE per world (Copilot audit fix, Dec 22,
+  // 2026): rebuilds fire on every sim tick batch, and placing
+  // the herd again each time reset its state mid-settle, so the
+  // startle could never complete above slow speed. A rebuild of
+  // the same world keeps the herd exactly where it is; only an
+  // animal the edits have left standing in water is moved.
+  if (lifePlacedWorld !== W.world || !herd.home) { placeLife(); lifePlacedWorld = W.world; }
+  else keepLifeDry();
   builtWorld = W.world;
   builtVersion = W.worldVersion;
   lastBuild = now;
@@ -2383,7 +2409,7 @@ function frame(now) {
   tgt.x += (tgtG.x - tgt.x) * k;
   tgt.z += (tgtG.z - tgt.z) * k;
   var n = w.size;
-  tgt.y = elevAt(tgt.x + n / 2, tgt.z + n / 2); // the look-at point rides the ground
+  tgt.y = groundAt(tgt.x + n / 2, tgt.z + n / 2); // the look-at point rides the ground (or the water lying on it)
   var sp = Math.sin(sph.ph);
   camera.position.set(
     tgt.x + sph.r * sp * Math.sin(sph.th),
@@ -2392,7 +2418,7 @@ function frame(now) {
   // Never sink into the hillside: the camera stays above the
   // terrain directly beneath it, so descending into a valley
   // and looking up at a ridge works without clipping through.
-  var gY = elevAt(camera.position.x + n / 2, camera.position.z + n / 2) + (sph.r < 14 ? 1.15 : 1.5); // standing eye height once you have arrived
+  var gY = groundAt(camera.position.x + n / 2, camera.position.z + n / 2) + (sph.r < 14 ? 1.15 : 1.5); // standing eye height once you have arrived
   if (camera.position.y < gY) camera.position.y = gY;
   camera.lookAt(tgt.x, tgt.y + 0.5, tgt.z);
   updateSkyAndSun(now);
@@ -2428,6 +2454,7 @@ var floraFocus = { x: 0, z: 0, band: -1 }; // world coords the flora/grass LOD i
 var lastFocusBuild = 0;
 var lifeT = 0;                    // the living layer's own clock (real seconds, activity-scaled by the sun)
 var lifeRng = new RNG(987654321); // render-side only; reseeded per world in placeLife()
+var lifePlacedWorld = null;       // the world life was placed for; rebuilds of it keep the herd
 
 function focusBand() { return sph.r < 18 ? 0 : sph.r < 70 ? 1 : 2; }
 
@@ -2774,6 +2801,43 @@ function cellWet(cx, cy) {
   return w.waterDepth[i] > 0.06 || w.elevation[i] < 0.05;
 }
 
+function nearestDryCell(cx, cy, maxR) {
+  // Expanding-ring search in a fixed order (no RNG drawn) for
+  // the nearest cell an animal may stand on — the same cellWet
+  // test movement uses. Deterministic, so a dry spawn or a dry
+  // animal never moves at all.
+  var n = W.world.size;
+  for (var r = 0; r <= maxR; r++) {
+    for (var dy = -r; dy <= r; dy++) for (var dx = -r; dx <= r; dx++) {
+      if (Math.max(Math.abs(dx), Math.abs(dy)) !== r) continue;
+      var x = Math.round(cx) + dx, y = Math.round(cy) + dy;
+      if (x < 1 || y < 1 || x >= n - 1 || y >= n - 1) continue;
+      if (!cellWet(x, y)) return { x: x, y: y };
+    }
+  }
+  return null;
+}
+
+function keepLifeDry() {
+  // An ordinary rebuild leaves the herd alone — its state, its
+  // positions, and the life RNG all survive (Copilot audit fix,
+  // Dec 22, 2026). The one exception: if the world's edits have
+  // put water under an animal, just that animal walks to the
+  // nearest dry ground.
+  if (!herdGroup || !herd.home) return;
+  var n = W.world.size;
+  for (var k = 0; k < herd.animals.length; k++) {
+    var a = herd.animals[k];
+    if (!cellWet(a.x + n / 2, a.z + n / 2)) continue;
+    var dry = nearestDryCell(a.x + n / 2, a.z + n / 2, 10);
+    if (dry) {
+      a.x = dry.x - n / 2; a.z = dry.y - n / 2;
+      a.tx = a.x; a.tz = a.z;
+      if (a.mode === 'walk') a.mode = 'graze';
+    }
+  }
+}
+
 function placeLife() {
   if (!herdGroup) return;
   var w = W.world, n = w.size;
@@ -2806,6 +2870,16 @@ function placeLife() {
       var ang = k / herd.animals.length * Math.PI * 2 + lifeRng.next() * 0.8;
       var rad = 1.6 + lifeRng.next() * 3.6;
       a.x = herd.wx + Math.cos(ang) * rad; a.z = herd.wz + Math.sin(ang) * rad;
+      // Spawn cells get the same water test movement uses
+      // (Copilot audit fix, Dec 22, 2026): the meadow cell was
+      // checked, the ring around it was not, and a deep cell
+      // sits inside the ring's reach on the default world.
+      // The search draws no RNG, so dry spawns land exactly
+      // where they always did.
+      if (cellWet(a.x + n / 2, a.z + n / 2)) {
+        var drySpawn = nearestDryCell(a.x + n / 2, a.z + n / 2, 10);
+        if (drySpawn) { a.x = drySpawn.x - n / 2; a.z = drySpawn.y - n / 2; }
+      }
       a.heading = lifeRng.next() * Math.PI * 2;
       a.mode = 'graze'; a.timer = 2 + lifeRng.next() * 6; a.amp = 0;
       a.tx = a.x; a.tz = a.z;

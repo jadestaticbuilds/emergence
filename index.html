@@ -1694,22 +1694,42 @@ var qLevel = 0, emaDt = 16, lastQChange = 0;
 var MAXT = 6500, MAXR = 1000;
 
 // ---------- field helpers (read-only) ----------
-function elevAt(gx, gy) { // bilinear elevation, in world units
+function elevCell(x, y) { // one cell's elevation (raw field units), seam-blended for the globe
+  // The sim itself does not wrap in x (SIM_CORE is untouched);
+  // this render-only blend pulls the few columns nearest the
+  // longitude seam toward the two edge columns' average, so the
+  // sphere's join is a smooth ramp instead of a cliff. It lives
+  // only in this module's field helpers — every 3D surface,
+  // plant and creature reads the world through them, so the
+  // rendered globe stays self-consistent.
   var w = W.world, n = w.size, e = w.elevation;
-  gx = clamp(gx, 0, n - 1.001); gy = clamp(gy, 0, n - 1.001);
+  x = ((x % n) + n) % n; y = clamp(y, 0, n - 1);
+  var v = e[y * n + x];
+  var sd = Math.abs(x - (n - 0.5)); sd = Math.min(sd, n - sd); // distance to the seam, which sits between the last and first columns
+  if (sd < 5.5) {
+    var f = 0.5 * clamp(1 - (sd - 0.5) / 5, 0, 1);
+    if (f > 0) { var avg = 0.5 * (e[y * n] + e[y * n + n - 1]); v = v * (1 - f) + avg * f; }
+  }
+  return v;
+}
+
+function elevAt(gx, gy) { // bilinear elevation, in world units; x wraps (longitude), y clamps (poles)
+  var n = W.world.size;
+  gx = ((gx % n) + n) % n; gy = clamp(gy, 0, n - 1.001);
   var x0 = Math.floor(gx), y0 = Math.floor(gy), fx = gx - x0, fy = gy - y0;
-  var i = y0 * n + x0;
-  var a = e[i], b = e[i + 1], c = e[i + n], d = e[i + n + 1];
+  var x1 = (x0 + 1) % n, y1 = Math.min(y0 + 1, n - 1);
+  var a = elevCell(x0, y0), b = elevCell(x1, y0), c = elevCell(x0, y1), d = elevCell(x1, y1);
   return (a + (b - a) * fx + (c - a) * fy + (a - b - c + d) * fx * fy) * VSCALE;
 }
 
 function waterSurfAt(gx, gy) { // highest nearby water surface, world units; -Infinity when dry
-  var w = W.world, n = w.size, e = w.elevation, wd = w.waterDepth;
-  gx = clamp(gx, 0, n - 1.001); gy = clamp(gy, 0, n - 1.001);
+  var w = W.world, n = w.size, wd = w.waterDepth;
+  gx = ((gx % n) + n) % n; gy = clamp(gy, 0, n - 1.001);
   var x0 = Math.floor(gx), y0 = Math.floor(gy), m = -Infinity;
   for (var j = 0; j <= 1; j++) for (var i2 = 0; i2 <= 1; i2++) {
-    var idx = (y0 + j) * n + (x0 + i2);
-    if (wd[idx] > 0.05) { var s = (e[idx] + wd[idx]) * VSCALE + 0.04; if (s > m) m = s; }
+    var cx2 = (x0 + i2) % n, cy2 = Math.min(y0 + j, n - 1);
+    var idx = cy2 * n + cx2;
+    if (wd[idx] > 0.05) { var s = (elevCell(cx2, cy2) + wd[idx]) * VSCALE + 0.04; if (s > m) m = s; }
   }
   return m;
 }
@@ -1717,6 +1737,67 @@ function groundAt(gx, gy) { // the surface a camera must clear: the terrain, or 
   var t = elevAt(gx, gy), s = waterSurfAt(gx, gy);
   return s > t ? s : t;
 }
+
+// ============================================================
+// GLOBE PASS (Dec 22, 2026 — George: "Make it a whole sphere,
+// a globe"). The 128x128 sim grid wraps onto a planet: grid x
+// is longitude (east edge joins west edge), grid y runs pole
+// to pole as latitude. Everything in this module that used to
+// place a point at (gx - n/2, height, gy - n/2) now goes
+// through surfPos / basisQuat, the single funnel onto the
+// sphere, so terrain, water, flora, grass, birds, herd and
+// camera can never disagree about where the surface is.
+//   PR — planet radius to sea level, in world units.
+//   GK — radial relief exaggeration: heights (and the local
+//     objects that stand on them) are scaled by GK, the way a
+//     desk globe raises its relief so mountains read from
+//     across the room. Horizontal arc per cell is ~3.9 units,
+//     so slopes are gentler than the flat build's — the price
+//     of a round world, paid openly.
+//   Polar taper — displacement fades toward the poles (full
+//     at the equator, 40% at the poles themselves), which
+//     softens the honest pinch where every longitude meets.
+// ============================================================
+var PR = 80, GK = 2.4;
+function latOf(gy) { var n = W.world.size; return (0.5 - clamp(gy, 0, n - 1) / (n - 1)) * Math.PI; }
+function lonOf(gx) { var n = W.world.size; return gx / n * Math.PI * 2; }
+function taperAt(lat) { return 0.4 + 0.6 * Math.pow(Math.abs(Math.cos(lat)), 0.5); }
+function poleFade(lat) { // heights sink toward sea level at the poles themselves, so the
+  // converging longitude rows meet at a smooth cap instead of a star of spikes
+  var a = Math.abs(lat);
+  return a < 1.25 ? 0 : Math.min(1, (a - 1.25) / 0.30);
+}
+function surfRadius(gx, gy, h) { var lat = latOf(gy); return PR + h * GK * taperAt(lat) * (1 - 0.85 * poleFade(lat)); }
+function surfPos(gx, gy, h, out) { // grid point + flat height -> a point on the planet
+  var lat = latOf(gy), lon = lonOf(gx), cl = Math.cos(lat), r = surfRadius(gx, gy, h);
+  out.set(cl * Math.sin(lon) * r, Math.sin(lat) * r, cl * Math.cos(lon) * r);
+  return out;
+}
+var _fr = { E: new THREE.Vector3(), U: new THREE.Vector3(), S: new THREE.Vector3() },
+    _fr2 = { E: new THREE.Vector3(), U: new THREE.Vector3(), S: new THREE.Vector3() };
+function frameAt(gx, gy, fr) { // the local frame: E east, U up (surface normal), S south
+  var lat = latOf(gy), lon = lonOf(gx);
+  var cl = Math.cos(lat), sl = Math.sin(lat), co = Math.cos(lon), si = Math.sin(lon);
+  fr.E.set(co, 0, -si);
+  fr.U.set(cl * si, sl, cl * co);
+  fr.S.set(sl * si, -cl, sl * co);
+  return fr;
+}
+var _bm4 = null;
+function basisQuat(gx, gy, out) { // orientation that stands a flat-built object upright on the sphere
+  frameAt(gx, gy, _fr2);
+  if (!_bm4) _bm4 = new THREE.Matrix4();
+  _bm4.makeBasis(_fr2.E, _fr2.U, _fr2.S);
+  out.setFromRotationMatrix(_bm4);
+  return out;
+}
+function camCellOf(p) { // a world-space point -> the grid cell beneath it (gx in [0,n), gy in [0,n-1])
+  var n = W.world.size, l = p.length() || 1;
+  var lat = Math.asin(clamp(p.y / l, -1, 1));
+  var lon = Math.atan2(p.x, p.z); if (lon < 0) lon += Math.PI * 2;
+  return { gx: lon / (Math.PI * 2) * n, gy: clamp((0.5 - lat / Math.PI) * (n - 1), 0, n - 1) };
+}
+var _camT = null, _camOff = null, _look = null; // allocated in init()
 
 // ============================================================
 // PHOTOGRAPHIC MATERIALS (Dec 22, 2026 — George's verdict on
@@ -1957,20 +2038,43 @@ function buildPhotoMasks() {
 // ---------- terrain ----------
 function buildTerrain() {
   var w = W.world, n = w.size;
-  if (!terrainGeo || terrainGeo.parameters.width !== n) {
+  if (!terrainGeo || terrainGeo.userData.n !== n) {
     if (terrainMesh) { scene.remove(terrainMesh); terrainGeo.dispose(); }
-    terrainGeo = new THREE.PlaneGeometry(n, n, n - 1, n - 1);
-    terrainGeo.rotateX(-Math.PI / 2);
+    // Globe grid: one vertex per cell, plus a wrap column at
+    // gx = n that shares column 0's position (uv.x = 1) so the
+    // longitude seam is real geometry, not a tear. Rows run
+    // pole to pole; the first and last rows converge at the
+    // poles (the honest pinch of grid data on a sphere).
+    var cols = n + 1, rows = n;
+    var positions = new Float32Array(cols * rows * 3);
+    var uvs = new Float32Array(cols * rows * 2);
+    var idx = [];
+    for (var iy = 0; iy < rows; iy++) for (var ix = 0; ix < cols; ix++) {
+      var vi = iy * cols + ix;
+      uvs[vi * 2] = ix / n; uvs[vi * 2 + 1] = 1 - iy / (n - 1);
+    }
+    for (var qy = 0; qy < rows - 1; qy++) for (var qx = 0; qx < cols - 1; qx++) {
+      var a = qy * cols + qx, b = a + 1, c = a + cols, d = c + 1;
+      idx.push(a, c, b, b, c, d);
+    }
+    terrainGeo = new THREE.BufferGeometry();
+    terrainGeo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+    terrainGeo.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
+    terrainGeo.setIndex(idx);
+    terrainGeo.userData.n = n;
     terrainMesh = new THREE.Mesh(terrainGeo, terrainMat);
     terrainMesh.castShadow = true;
     terrainMesh.receiveShadow = true;
     terrainMesh.frustumCulled = false;
     scene.add(terrainMesh);
   }
-  // PlaneGeometry vertex order is row-major (iy, ix), which is
-  // exactly the field index order y*N+x after the rotateX.
   var pos = terrainGeo.attributes.position;
-  for (var i = 0; i < pos.count; i++) pos.setY(i, w.elevation[i] * VSCALE);
+  var v = new THREE.Vector3(), vi2 = 0;
+  for (var iy2 = 0; iy2 < n; iy2++) for (var ix2 = 0; ix2 <= n; ix2++) {
+    var gx2 = ix2 % n;
+    surfPos(gx2, iy2, elevCell(gx2, iy2) * VSCALE, v);
+    pos.setXYZ(vi2++, v.x, v.y, v.z);
+  }
   pos.needsUpdate = true;
   terrainGeo.computeVertexNormals();
 }
@@ -1997,6 +2101,7 @@ function updateTexture() {
     albedoImg = albedoCtx.createImageData(R, R);
     if (albedoTex) albedoTex.dispose();
     albedoTex = new THREE.CanvasTexture(albedoCanvas);
+    albedoTex.wrapS = THREE.RepeatWrapping; // the globe's wrap column samples across the longitude seam
     albedoTex.colorSpace = THREE.SRGBColorSpace;
     albedoTex.anisotropy = 4;
     terrainMat.map = albedoTex;
@@ -2011,6 +2116,7 @@ function updateTexture() {
     aoImg = aoCtx.createImageData(R, R);
     if (aoTex) aoTex.dispose();
     aoTex = new THREE.CanvasTexture(aoCanvas);
+    aoTex.wrapS = THREE.RepeatWrapping;
     if (photoUniforms) photoUniforms.uAO.value = aoTex;
   }
   var d = albedoImg.data, ad = aoImg.data;
@@ -2028,6 +2134,7 @@ function updateTexture() {
 }
 
 // ---------- water: a surface only where the field is wet ----------
+var _wv = null; // allocated in init()
 function buildWater() {
   var w = W.world, n = w.size, e = w.elevation, wd = w.waterDepth;
   var CW = n + 1;
@@ -2036,7 +2143,7 @@ function buildWater() {
   for (y = 0; y < n; y++) for (x = 0; x < n; x++) {
     i = y * n + x;
     if (wd[i] <= 0.05) continue;
-    var s = e[i] + wd[i]; // this cell's own water-surface height
+    var s = elevCell(x, y) + wd[i]; // this cell's own water-surface height (seam-blended, as the terrain reads it)
     var c00 = y * CW + x;
     ch[c00] += s; cc[c00]++;
     ch[c00 + 1] += s; cc[c00 + 1]++;
@@ -2049,7 +2156,8 @@ function buildWater() {
     if (!cc[c]) continue;
     cornerIndex[c] = positions.length / 3;
     var cx = c % CW, cy = (c / CW) | 0;
-    positions.push(cx - n / 2, (ch[c] / cc[c]) * VSCALE + 0.04, cy - n / 2);
+    surfPos(cx % n, Math.min(cy, n - 1), (ch[c] / cc[c]) * VSCALE + 0.04, _wv);
+    positions.push(_wv.x, _wv.y, _wv.z);
   }
   var indices = [];
   for (y = 0; y < n; y++) for (x = 0; x < n; x++) {
@@ -2115,9 +2223,15 @@ function buildFlora() {
     var jx = latticeHash(x, y, seed + 101), jz = latticeHash(x, y, seed + 202);
     var gx = x + (jx - 0.5) * 0.8, gy = y + (jz - 0.5) * 0.8;
     var ts = (0.8 + latticeHash(x, y, seed + 303) * 0.9) * (0.7 + w.vegetation[i] * 0.5);
-    dummy.position.set(gx - n / 2, elevAt(gx, gy) - 0.06, gy - n / 2);
-    dummy.rotation.set(0, h1 * 6.283, 0);
-    dummy.scale.set(ts, ts * (0.9 + latticeHash(x, y, seed + 404) * 0.35), ts);
+    // Polar thinning (globe pass): forest thins toward the
+    // poles, where the grid's pinch would otherwise crowd a
+    // whole latitude of trees into a shrinking ring.
+    var pLat = Math.abs(latOf(gy));
+    if (pLat > 1.15 && latticeHash(x * 11, y * 13, seed + 1111) > clamp(1.85 - pLat, 0.12, 1)) continue;
+    surfPos(gx, gy, elevAt(gx, gy) - 0.06, dummy.position);
+    basisQuat(gx, gy, dummy.quaternion);
+    dummy.rotateY(h1 * 6.283);
+    dummy.scale.set(ts * GK, ts * GK * (0.9 + latticeHash(x, y, seed + 404) * 0.35), ts * GK);
     dummy.updateMatrix();
     // Crown colour: arid olive -> deep green by the cell's own
     // moisture, jittered per tree by the seeded hash.
@@ -2186,9 +2300,10 @@ function buildFlora() {
     var rjx = latticeHash(x, y, seed + 606), rjz = latticeHash(x, y, seed + 707);
     var rgx = x + (rjx - 0.5) * 0.7, rgy = y + (rjz - 0.5) * 0.7;
     var rs = 0.45 + latticeHash(x, y, seed + 808) * 1.25;
-    dummy.position.set(rgx - n / 2, elevAt(rgx, rgy) + rs * 0.12, rgy - n / 2);
-    dummy.rotation.set(rh * 3.1, rh * 6.283, rh * 2.2);
-    dummy.scale.set(rs, rs * 0.72, rs);
+    surfPos(rgx, rgy, elevAt(rgx, rgy) + rs * 0.12, dummy.position);
+    basisQuat(rgx, rgy, dummy.quaternion);
+    dummy.rotateX(rh * 3.1); dummy.rotateY(rh * 6.283); dummy.rotateZ(rh * 2.2);
+    dummy.scale.set(rs * GK, rs * GK * 0.72, rs * GK);
     dummy.updateMatrix();
     rocksMesh.setMatrixAt(placedRocks, dummy.matrix);
     placedRocks++;
@@ -2248,7 +2363,7 @@ function updateSkyAndSun(now) {
   _sunDir.set(Math.cos(elA) * 0.85, Math.sin(elA), 0.5);
   if (dayT < 0.98) _sunDir.lerp(_moonDir, 1 - dayT);
   _sunDir.normalize();
-  sun.position.copy(_sunDir).multiplyScalar(420);
+  sun.position.copy(_sunDir).multiplyScalar(560);
   sun.intensity = lerp(0.22, 1.35, dayT);
   sun.color.setRGB(1, 1, 1).lerp(tmpColor.setRGB(1.0, 0.68, 0.40, THREE.SRGBColorSpace), warmF * 0.65 * dayT);
   if (dayT < 0.5) sun.color.lerp(tmpColor.setRGB(0.62, 0.72, 0.95, THREE.SRGBColorSpace), (0.5 - dayT) * 1.2);
@@ -2265,7 +2380,7 @@ function updateSkyAndSun(now) {
 }
 
 // ---------- camera & controls (custom, touch-first) ----------
-var sph = { r: 175, th: 0.85, ph: 1.0 }, sphG = { r: 175, th: 0.85, ph: 1.0 };
+var sph = { r: 235, th: 0.85, ph: 1.0 }, sphG = { r: 235, th: 0.85, ph: 1.0 };
 var tgt = null, tgtG = null;
 function resetView(snap) {
   var n = W.world.size;
@@ -2275,8 +2390,8 @@ function resetView(snap) {
     cx = (bb.x0 + bb.x1 + 1) / 2; cy = (bb.y0 + bb.y1 + 1) / 2;
     bw = Math.max(20, bb.x1 - bb.x0 + 1); bh = Math.max(20, bb.y1 - bb.y0 + 1);
   }
-  tgtG.set(cx - n / 2, elevAt(cx, cy), cy - n / 2);
-  sphG.r = clamp(Math.max(bw, bh) * 1.85, 70, 300);
+  tgtG.set(cx - n / 2, 0, cy - n / 2);
+  sphG.r = 235; // world units from the surface point: the whole planet in frame
   sphG.th = 0.85; sphG.ph = 0.99;
   if (snap) { sph.r = sphG.r; sph.th = sphG.th; sph.ph = sphG.ph; tgt.copy(tgtG); }
 }
@@ -2299,8 +2414,8 @@ function pickCell(ev) {
   var hits = raycaster.intersectObject(terrainMesh, false);
   if (!hits.length && waterMesh) hits = raycaster.intersectObject(waterMesh, false);
   if (!hits.length) return null;
-  var p = hits[0].point, n = W.world.size;
-  return { cx: p.x + n / 2, cy: p.z + n / 2 };
+  var c = camCellOf(hits[0].point);
+  return { cx: c.gx, cy: c.gy };
 }
 var pointers3 = new Map();
 var lastPinch3 = 0, lastMid3 = null, painting3 = false, downInfo = null;
@@ -2326,7 +2441,7 @@ function bindControls() {
       var dist = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
       var mid = { x: (pts[0].x + pts[1].x) / 2, y: (pts[0].y + pts[1].y) / 2 };
       if (lastPinch3 > 0 && lastMid3) {
-        sphG.r = clamp(sphG.r * (lastPinch3 / dist), 2.4, 340); // 2.4: the last stretch of pinch is the arrival — ground level, horizon up
+        sphG.r = clamp(sphG.r * (lastPinch3 / dist), 2.2, 1000); // 2.2: the last stretch of pinch is the arrival — ground level, horizon up
         panBy(mid.x - lastMid3.x, mid.y - lastMid3.y);
       }
       lastPinch3 = dist; lastMid3 = mid;
@@ -2367,7 +2482,7 @@ function bindControls() {
   el.addEventListener('pointercancel', endP3);
   el.addEventListener('wheel', function (ev) {
     ev.preventDefault();
-    sphG.r = clamp(sphG.r * (ev.deltaY > 0 ? 1.13 : 0.885), 2.4, 340);
+    sphG.r = clamp(sphG.r * (ev.deltaY > 0 ? 1.13 : 0.885), 2.2, 1000);
   }, { passive: false });
   el.addEventListener('dblclick', function () { resetView(false); });
   el.addEventListener('contextmenu', function (ev) { ev.preventDefault(); });
@@ -2409,18 +2524,32 @@ function frame(now) {
   tgt.x += (tgtG.x - tgt.x) * k;
   tgt.z += (tgtG.z - tgt.z) * k;
   var n = w.size;
-  tgt.y = groundAt(tgt.x + n / 2, tgt.z + n / 2); // the look-at point rides the ground (or the water lying on it)
+  // The look-at point rides the surface (or the water lying on
+  // it) at the target cell, and the camera orbits in that
+  // point's local frame — east, up, south — so orbiting the
+  // planet and standing on it are the same gesture at
+  // different distances.
+  var tcx = tgt.x + n / 2, tcy = tgt.z + n / 2;
+  surfPos(tcx, tcy, groundAt(tcx, tcy), _camT);
+  frameAt(tcx, tcy, _fr);
   var sp = Math.sin(sph.ph);
-  camera.position.set(
-    tgt.x + sph.r * sp * Math.sin(sph.th),
-    tgt.y + sph.r * Math.cos(sph.ph),
-    tgt.z + sph.r * sp * Math.cos(sph.th));
-  // Never sink into the hillside: the camera stays above the
-  // terrain directly beneath it, so descending into a valley
-  // and looking up at a ridge works without clipping through.
-  var gY = groundAt(camera.position.x + n / 2, camera.position.z + n / 2) + (sph.r < 14 ? 1.15 : 1.5); // standing eye height once you have arrived
-  if (camera.position.y < gY) camera.position.y = gY;
-  camera.lookAt(tgt.x, tgt.y + 0.5, tgt.z);
+  _camOff.set(sph.r * sp * Math.sin(sph.th), sph.r * Math.cos(sph.ph), sph.r * sp * Math.cos(sph.th));
+  camera.position.copy(_camT)
+    .addScaledVector(_fr.E, _camOff.x)
+    .addScaledVector(_fr.U, _camOff.y)
+    .addScaledVector(_fr.S, _camOff.z);
+  // Never sink into the hillside or the lake: the camera stays
+  // above the surface directly beneath it (terrain or water,
+  // via groundAt and the same radius funnel as everything
+  // else), at standing eye height once you have arrived.
+  var ccam = camCellOf(camera.position);
+  var reqR = surfRadius(ccam.gx, ccam.gy, groundAt(ccam.gx, ccam.gy)) + (sph.r < 30 ? 1.15 * GK : 1.5 * GK);
+  var curR = camera.position.length();
+  if (curR < reqR) camera.position.multiplyScalar(reqR / curR);
+  camera.up.copy(_fr.U); // up is the local up, so the horizon sits level when you stand
+  _look.copy(_camT).addScaledVector(_fr.U, 1.2);
+  camera.lookAt(_look);
+  if (skyMat) skyMat.uniforms.uUp.value.copy(_fr.U);
   updateSkyAndSun(now);
   updateArrival(Math.min(0.1, dt / 1000));
   maybeRefocusFlora(now);
@@ -2456,10 +2585,10 @@ var lifeT = 0;                    // the living layer's own clock (real seconds,
 var lifeRng = new RNG(987654321); // render-side only; reseeded per world in placeLife()
 var lifePlacedWorld = null;       // the world life was placed for; rebuilds of it keep the herd
 
-function focusBand() { return sph.r < 18 ? 0 : sph.r < 70 ? 1 : 2; }
+function focusBand() { return sph.r < 55 ? 0 : sph.r < 170 ? 1 : 2; }
 
 function updateArrival(dtSec) {
-  var rF = clamp((26 - sph.r) / 20, 0, 1);        // close in…
+  var rF = clamp((22 - sph.r) / 15, 0, 1);        // close in…
   var phF = clamp((sph.ph - 1.02) / 0.38, 0, 1); // …and looking outward, horizon up
   var goal = rF * phF;
   arrivalF += (goal - arrivalF) * Math.min(1, dtSec * 3.2 + 0.03);
@@ -2647,9 +2776,10 @@ function buildGrass() {
       if (gate > dens + 0.30) continue;
       var gx = x + (latticeHash(x * 7 + k * 131, y * 3, w.seed ^ 0x67a55) - 0.5) * 0.92;
       var gy = y + (latticeHash(x * 3, y * 7 + k * 137, w.seed ^ 0x67a55) - 0.5) * 0.92;
-      dummy.position.set(gx - n / 2, elevAt(gx, gy) - 0.03, gy - n / 2);
-      dummy.rotation.set(0, gate * 6.283, 0);
-      var sc = 0.75 + latticeHash(x + k, y, w.seed + 717) * 0.65;
+      surfPos(gx, gy, elevAt(gx, gy) - 0.03, dummy.position);
+      basisQuat(gx, gy, dummy.quaternion);
+      dummy.rotateY(gate * 6.283);
+      var sc = (0.75 + latticeHash(x + k, y, w.seed + 717) * 0.65) * GK;
       dummy.scale.set(sc, sc * (0.85 + latticeHash(x, y + k, w.seed + 818) * 0.5), sc);
       dummy.updateMatrix();
       grassMesh.setMatrixAt(count, dummy.matrix);
@@ -2701,7 +2831,7 @@ function buildBirds() {
     var wr = new THREE.Mesh(wingGeo, mat); wr.scale.x = -1;
     var bd = new THREE.Mesh(bodyGeo, mat);
     g.add(wl); g.add(wr); g.add(bd);
-    g.scale.setScalar(1.5);
+    g.scale.setScalar(1.5 * GK);
     birdGroup.add(g);
     var cross = (k % 3 === 2);
     birds.push({
@@ -2743,8 +2873,9 @@ function updateBirds(dt, act) {
     var glide = 0.35 + 0.65 * (0.5 + 0.5 * Math.sin(lifeT * 0.37 + b.phase * 2.1));
     var flap = Math.sin(lifeT * (2.5 + act * 6.5) + b.phase * 3.7) * (0.15 + act * 0.6) * glide;
     b.wl.rotation.z = flap; b.wr.rotation.z = -flap;
-    b.g.position.set(b.x, b.y, b.z);
-    b.g.rotation.y = b.heading;
+    surfPos(b.x + n / 2, b.z + n / 2, b.y, b.g.position);
+    basisQuat(b.x + n / 2, b.z + n / 2, b.g.quaternion);
+    b.g.rotateY(b.heading);
   }
 }
 
@@ -2770,6 +2901,7 @@ function buildHerd() {
   var legOff = [0, Math.PI, Math.PI, 0]; // diagonal pairs swing together
   for (var k = 0; k < 7; k++) {
     var g = new THREE.Group();
+    g.scale.setScalar(GK);
     var body = new THREE.Group(); body.position.y = 0.82;
     var bm = new THREE.Mesh(bodyGeo, herdMat); bm.castShadow = true;
     body.add(bm);
@@ -2903,7 +3035,9 @@ function placeLife() {
 
 function startFlee() {
   var n = W.world.size;
-  var dx = herd.wx - camera.position.x, dz = herd.wz - camera.position.z;
+  var cc = camCellOf(camera.position);
+  var dx = herd.wx - (cc.gx - n / 2), dz = herd.wz - (cc.gy - n / 2);
+  dx -= n * Math.round(dx / n); // longitude wraps: flee the short way around
   var d = Math.hypot(dx, dz) || 1;
   var tx = herd.wx + dx / d * 15, tz = herd.wz + dz / d * 15;
   for (var k = 0; k < herd.animals.length; k++) {
@@ -2918,7 +3052,9 @@ function startFlee() {
 function updateHerd(dt, act) {
   if (!herdGroup || !herd.home) return;
   var n = W.world.size;
-  var camD = Math.hypot(camera.position.x - herd.wx, camera.position.z - herd.wz);
+  var cc2 = camCellOf(camera.position);
+  var cdx = (cc2.gx - n / 2) - herd.wx; cdx -= n * Math.round(cdx / n);
+  var camD = Math.hypot(cdx, (cc2.gy - n / 2) - herd.wz);
   var closing = (herd.prevCamD - camD) / Math.max(dt, 0.001);
   if (herd.state === 'graze') {
     if (arrivalF > 0.45 && camD < 30 && (closing > 0.8 || (camD < 13 && arrivalF > 0.6))) { herd.state = 'alert'; herd.settle = 0; }
@@ -2979,8 +3115,9 @@ function updateHerd(dt, act) {
     a.headCur += (headTgt - a.headCur) * Math.min(1, dt * (herd.state === 'alert' ? 10 : 3.5)); // heads snap UP, lower slowly
     a.head.rotation.z = a.headCur;
     var gy = elevAt(a.x + n / 2, a.z + n / 2);
-    a.g.position.set(a.x, gy, a.z);
-    a.g.rotation.y = a.heading;
+    surfPos(a.x + n / 2, a.z + n / 2, gy, a.g.position);
+    basisQuat(a.x + n / 2, a.z + n / 2, a.g.quaternion);
+    a.g.rotateY(a.heading);
     var fwX = Math.cos(a.heading), fwZ = -Math.sin(a.heading);
     var e1 = elevAt(a.x + fwX * 0.55 + n / 2, a.z + fwZ * 0.55 + n / 2);
     var e0 = elevAt(a.x - fwX * 0.55 + n / 2, a.z - fwZ * 0.55 + n / 2);
@@ -3013,6 +3150,7 @@ function probe() {
   return { distinct: colors.size, mean: sum / (256 * 3), frames: frames, qLevel: qLevel, trees: placedTrees, rocks: placedRocks,
            photo: photoReady, photoApplied: photoApplied, photoTex: photoTex ? Object.keys(photoTex).length : 0,
            grown: grownPlaced, grass: grassCount, herd: herd.state, herdHome: !!herd.home, birds: birds.length,
+           planetR: PR, camR: Math.round(camera.position.length() * 10) / 10,
            arrival: Math.round(arrivalF * 100) / 100, sunHold: !!W.sunHold, speed: W.speed };
 }
 
@@ -3034,7 +3172,7 @@ function init() {
   container.appendChild(renderer.domElement);
 
   scene = new THREE.Scene();
-  scene.fog = new THREE.Fog(0xbcd9ea, 240, 1100);
+  scene.fog = new THREE.Fog(0xbcd9ea, 650, 3400);
   camera = new THREE.PerspectiveCamera(55, window.innerWidth / window.innerHeight, 0.1, 4200);
   tgt = new THREE.Vector3(0, 0, 0);
   tgtG = new THREE.Vector3(0, 0, 0);
@@ -3045,7 +3183,7 @@ function init() {
   sun.castShadow = true;
   sun.shadow.mapSize.set(QLEVELS[0].shadow, QLEVELS[0].shadow);
   var sc = sun.shadow.camera;
-  sc.left = -120; sc.right = 120; sc.top = 120; sc.bottom = -120; sc.near = 50; sc.far = 950;
+  sc.left = -140; sc.right = 140; sc.top = 140; sc.bottom = -140; sc.near = 200; sc.far = 1250;
   sun.shadow.bias = -0.0006;
   sun.shadow.normalBias = 0.6;
   scene.add(sun);
@@ -3053,9 +3191,10 @@ function init() {
 
   skyMat = new THREE.ShaderMaterial({
     side: THREE.BackSide, depthWrite: false, fog: false,
-    uniforms: { top: { value: new THREE.Color(0.2, 0.42, 0.72) }, mid: { value: new THREE.Color(0.74, 0.85, 0.93) }, bot: { value: new THREE.Color(0.36, 0.44, 0.48) } },
-    vertexShader: 'varying vec3 vP; void main(){ vP = position; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }',
-    fragmentShader: 'varying vec3 vP; uniform vec3 top; uniform vec3 mid; uniform vec3 bot; void main(){ float h = normalize(vP).y; vec3 c = h > 0.0 ? mix(mid, top, pow(h, 0.62)) : mix(mid, bot, pow(-h, 0.5)); gl_FragColor = vec4(c, 1.0); }'
+    uniforms: { top: { value: new THREE.Color(0.2, 0.42, 0.72) }, mid: { value: new THREE.Color(0.74, 0.85, 0.93) }, bot: { value: new THREE.Color(0.36, 0.44, 0.48) },
+                uUp: { value: new THREE.Vector3(0, 1, 0) } },
+    vertexShader: 'varying vec3 vP; void main(){ vP = (modelMatrix * vec4(position, 1.0)).xyz; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }',
+    fragmentShader: 'varying vec3 vP; uniform vec3 top; uniform vec3 mid; uniform vec3 bot; uniform vec3 uUp; void main(){ float h = dot(normalize(vP - cameraPosition), uUp); vec3 c = h > 0.0 ? mix(mid, top, pow(h, 0.62)) : mix(mid, bot, pow(-h, 0.5)); gl_FragColor = vec4(c, 1.0); }'
   });
   scene.add(new THREE.Mesh(new THREE.SphereGeometry(1600, 24, 12), skyMat));
 
@@ -3094,8 +3233,8 @@ function init() {
         '    vec4 m2 = texture2D(uMask2, vMapUv);',
         '    float camd = length(cameraPosition - vWPos);',
         '    float farF = smoothstep(55.0, 170.0, camd);',
-        '    vec2 uvA = vWPos.xz / uTileNear;',
-        '    vec2 uvB = vWPos.xz / uTileFar;',
+        '    vec2 uvA = vMapUv * 8.0;', // 16-cell and 64-cell photo tiles, counted in grid uv so they wrap the globe evenly
+        '    vec2 uvB = vMapUv * 2.0;',
         '    float wGrass = m1.r * (1.0 - m2.g * 0.85);',
         '    float wRock = m1.g;',
         '    float wSand = m1.b;',
@@ -3147,6 +3286,8 @@ function init() {
 
   dummy = new THREE.Object3D();
   tmpColor = new THREE.Color();
+  _wv = new THREE.Vector3();
+  _camT = new THREE.Vector3(); _camOff = new THREE.Vector3(); _look = new THREE.Vector3();
   var trunkGeo = new THREE.CylinderGeometry(0.10, 0.16, 1.15, 5);
   trunkGeo.translate(0, 0.575, 0);
   var crownGeo = new THREE.IcosahedronGeometry(1.3, 1);
@@ -3221,7 +3362,7 @@ try {
     frame: frame,
     resetView: function () { resetView(false); },
     goGround: function () { // stand in the herd's meadow, for headless checks
-      if (herd.home) { tgtG.set(herd.wx + 7, 0, herd.wz + 5); sphG.r = 8; sphG.ph = 1.38; sphG.th = 2.2; }
+      if (herd.home) { tgtG.set(herd.wx + 7, 0, herd.wz + 5); sphG.r = 10; sphG.ph = 1.38; sphG.th = 2.2; }
     },
     probe: probe,
     get ready() { return ready; },

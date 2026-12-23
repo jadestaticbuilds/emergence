@@ -1340,11 +1340,18 @@ function refreshHud() {
   var season = SEASONS[Math.floor(doy / 30.4) % 12];
   ageLine.textContent = 'Year ' + yr + ' · Day ' + (doy + 1) + ' · ' + season;
   seedLine.textContent = seedCode(world) + ' · ' + (world.mode === 'continent' ? 'generated continent' : 'blank canvas');
-  // The label names the light you are actually looking at:
-  // with the light held, that is the held hour, not the world
-  // clock still ticking underneath it (Copilot audit fix,
-  // Dec 22, 2026 — the label could reach "night" over dawn light).
-  var h = sunHold ? continuousHour() : hourOfDay(world);
+  // The label names the light you are actually looking at.
+  // On the globe that light is LOCAL (globe-fixes pass): the
+  // 3D module publishes the camera's local hour — the global
+  // hour rotated by the camera's longitude, the centre column
+  // keeping the global hour — and the label names the phase of
+  // that local hour, held or not. In Map mode there is no
+  // camera longitude, so the label keeps the global hour (and,
+  // per the Dec 22, 2026 Copilot fix, the held hour when the
+  // light is held).
+  var h;
+  if (window.__em3d && window.__em3d.localHour) h = window.__em3d.localHour();
+  else h = sunHold ? continuousHour() : hourOfDay(world);
   var phase = h < 5 ? 'deep night' : h < 7 ? 'dawn' : h < 11 ? 'morning' : h < 14 ? 'midday' : h < 17 ? 'afternoon' : h < 19.5 ? 'dusk' : h < 21 ? 'evening' : 'night';
   clockRead.textContent = sunHold ? 'light held · ' + phase + ' stays'
     : speed === 0 ? 'paused · ' + phase
@@ -1722,6 +1729,32 @@ function elevAt(gx, gy) { // bilinear elevation, in world units; x wraps (longit
   return (a + (b - a) * fx + (c - a) * fy + (a - b - c + d) * fx * fy) * VSCALE;
 }
 
+function poleRowHeight(gy) { // the single height of a pole row, world units (globe-fixes pass)
+  // The pole rows are ONE point on the planet, so they get ONE
+  // height: the mean of the row's blended elevations, with the
+  // mean water surface of the row's wet cells folded in, so a
+  // polar sea also caps at a single level. surfRadius and
+  // waterSurfAt both read this, so terrain and water can never
+  // disagree about where the pole is. Cached per world+version:
+  // it is read for every pole vertex on every rebuild.
+  var w = W.world, n = w.size;
+  var key = gy === 0 ? 0 : 1;
+  if (poleRowCache.world === w && poleRowCache.version === W.worldVersion && poleRowCache.v[key] !== null) return poleRowCache.v[key];
+  var row = gy === 0 ? 0 : n - 1, sum = 0, wsum = 0, wcount = 0;
+  for (var x = 0; x < n; x++) {
+    sum += elevCell(x, row);
+    var wd = w.waterDepth[row * n + x];
+    if (wd > 0.05) { wsum += elevCell(x, row) + wd; wcount++; }
+  }
+  var h = sum / n;
+  if (wcount) { var ws = wsum / wcount; if (ws > h) h = ws; }
+  h *= VSCALE;
+  if (poleRowCache.world !== w || poleRowCache.version !== W.worldVersion) poleRowCache = { world: w, version: W.worldVersion, v: [null, null] };
+  poleRowCache.v[key] = h;
+  return h;
+}
+var poleRowCache = { world: null, version: -1, v: [null, null] };
+
 function waterSurfAt(gx, gy) { // highest nearby water surface, world units; -Infinity when dry
   var w = W.world, n = w.size, wd = w.waterDepth;
   gx = ((gx % n) + n) % n; gy = clamp(gy, 0, n - 1.001);
@@ -1729,7 +1762,13 @@ function waterSurfAt(gx, gy) { // highest nearby water surface, world units; -In
   for (var j = 0; j <= 1; j++) for (var i2 = 0; i2 <= 1; i2++) {
     var cx2 = (x0 + i2) % n, cy2 = Math.min(y0 + j, n - 1);
     var idx = cy2 * n + cx2;
-    if (wd[idx] > 0.05) { var s = (elevCell(cx2, cy2) + wd[idx]) * VSCALE + 0.04; if (s > m) m = s; }
+    if (wd[idx] > 0.05) {
+      // At the pole rows the water surface is the pole's single
+      // height (globe-fixes pass), the same value the terrain
+      // cap reads, not this longitude's own cell.
+      var s = (cy2 === 0 || cy2 === n - 1) ? poleRowHeight(cy2) + 0.04 : (elevCell(cx2, cy2) + wd[idx]) * VSCALE + 0.04;
+      if (s > m) m = s;
+    }
   }
   return m;
 }
@@ -1767,7 +1806,17 @@ function poleFade(lat) { // heights sink toward sea level at the poles themselve
   var a = Math.abs(lat);
   return a < 1.25 ? 0 : Math.min(1, (a - 1.25) / 0.30);
 }
-function surfRadius(gx, gy, h) { var lat = latOf(gy); return PR + h * GK * taperAt(lat) * (1 - 0.85 * poleFade(lat)); }
+function surfRadius(gx, gy, h) {
+  var n = W.world.size;
+  // Pole rows (globe-fixes pass, Copilot HIGH): the pole is one
+  // point, so its radius is the pole's single height
+  // (poleRowHeight), the same for every longitude. Before this,
+  // each longitude kept 15% of its own elevation at the pole and
+  // the rows formed a ~4-5 unit axial stack instead of a cap.
+  if (gy <= 0 || gy >= n - 1) return PR + poleRowHeight(gy <= 0 ? 0 : n - 1) * GK;
+  var lat = latOf(gy);
+  return PR + h * GK * taperAt(lat) * (1 - 0.85 * poleFade(lat));
+}
 function surfPos(gx, gy, h, out) { // grid point + flat height -> a point on the planet
   var lat = latOf(gy), lon = lonOf(gx), cl = Math.cos(lat), r = surfRadius(gx, gy, h);
   out.set(cl * Math.sin(lon) * r, Math.sin(lat) * r, cl * Math.cos(lon) * r);
@@ -1798,6 +1847,7 @@ function camCellOf(p) { // a world-space point -> the grid cell beneath it (gx i
   return { gx: lon / (Math.PI * 2) * n, gy: clamp((0.5 - lat / Math.PI) * (n - 1), 0, n - 1) };
 }
 var _camT = null, _camOff = null, _look = null; // allocated in init()
+var camLocal = { gx: 64, gy: 64, elev: 1, dayT: 1, warmF: 0 }; // the local sun at the view's centre, refreshed in frame()
 
 // ============================================================
 // PHOTOGRAPHIC MATERIALS (Dec 22, 2026 — George's verdict on
@@ -2077,6 +2127,35 @@ function buildTerrain() {
   }
   pos.needsUpdate = true;
   terrainGeo.computeVertexNormals();
+  averageSeamNormals(terrainGeo, n + 1, n);
+}
+
+// The wrap column (ix = n) shares column 0's positions but not
+// its vertices, so computeVertexNormals averages each side's
+// one-sided triangle fan only and the seam lights as a crease
+// (measured: coincident normals differing by a mean of 42.5
+// degrees, max 119.8, before this fix). Average the two columns'
+// normals (and the pole rows', which are the same trick at the
+// caps) so the join is lit as one surface. (Globe-fixes pass.)
+function averageSeamNormals(geo, cols, rows) {
+  var na = geo.attributes.normal;
+  function avgPair(i1, i2) {
+    var x = na.getX(i1) + na.getX(i2), y = na.getY(i1) + na.getY(i2), z = na.getZ(i1) + na.getZ(i2);
+    var l = Math.hypot(x, y, z);
+    if (l < 1e-9) return;
+    x /= l; y /= l; z /= l;
+    na.setXYZ(i1, x, y, z); na.setXYZ(i2, x, y, z);
+  }
+  var iy, ix;
+  for (iy = 0; iy < rows; iy++) avgPair(iy * cols, iy * cols + cols - 1);
+  for (var row = 0; row < rows; row += rows - 1) {
+    var sx = 0, sy = 0, sz = 0;
+    for (ix = 0; ix < cols; ix++) { var vi = row * cols + ix; sx += na.getX(vi); sy += na.getY(vi); sz += na.getZ(vi); }
+    var ll = Math.hypot(sx, sy, sz);
+    if (ll < 1e-9) continue;
+    for (ix = 0; ix < cols; ix++) na.setXYZ(row * cols + ix, sx / ll, sy / ll, sz / ll);
+  }
+  na.needsUpdate = true;
 }
 
 // The terrain texture IS the 2D albedo pass (same materials:
@@ -2156,7 +2235,12 @@ function buildWater() {
     if (!cc[c]) continue;
     cornerIndex[c] = positions.length / 3;
     var cx = c % CW, cy = (c / CW) | 0;
-    surfPos(cx % n, Math.min(cy, n - 1), (ch[c] / cc[c]) * VSCALE + 0.04, _wv);
+    // Corners on the pole rows converge on the pole point: hand
+    // them the pole's single height (globe-fixes pass) so the
+    // water cap is one point like the terrain cap.
+    var wy2 = Math.min(cy, n - 1);
+    var wh = (cy === 0 || cy === n) ? poleRowHeight(wy2) + 0.04 : (ch[c] / cc[c]) * VSCALE + 0.04;
+    surfPos(cx % n, wy2, wh, _wv);
     positions.push(_wv.x, _wv.y, _wv.z);
   }
   var indices = [];
@@ -2172,6 +2256,28 @@ function buildWater() {
   geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
   geo.setIndex(indices);
   geo.computeVertexNormals();
+  // Water corners are shared between cells, but the corner at
+  // cx = n duplicates the corner at cx = 0 as a separate vertex:
+  // average coincident corners' normals so the seam does not
+  // crease the water either (globe-fixes pass).
+  {
+    var wna = geo.attributes.normal, wpos = geo.attributes.position;
+    var byKey = {};
+    for (var wi = 0; wi < wpos.count; wi++) {
+      var key = Math.round(wpos.getX(wi) * 64) + ',' + Math.round(wpos.getY(wi) * 64) + ',' + Math.round(wpos.getZ(wi) * 64);
+      if (!byKey[key]) byKey[key] = { list: [], x: 0, y: 0, z: 0 };
+      byKey[key].list.push(wi);
+      byKey[key].x += wna.getX(wi); byKey[key].y += wna.getY(wi); byKey[key].z += wna.getZ(wi);
+    }
+    for (var k2 in byKey) {
+      var g2 = byKey[k2];
+      if (g2.list.length < 2) continue;
+      var gl2 = Math.hypot(g2.x, g2.y, g2.z);
+      if (gl2 < 1e-9) continue;
+      for (var wj = 0; wj < g2.list.length; wj++) wna.setXYZ(g2.list[wj], g2.x / gl2, g2.y / gl2, g2.z / gl2);
+    }
+    wna.needsUpdate = true;
+  }
   if (!waterMesh) {
     waterMesh = new THREE.Mesh(geo, waterMat);
     waterMesh.receiveShadow = true;
@@ -2209,9 +2315,26 @@ function buildFlora() {
   var grownR = [58, 50, 42][band], grownCapTotal = [780, 560, 340][band];
   var order = cand.map(function (ci) {
     var cx2 = ci % n, cy2 = (ci / n) | 0;
-    var dx2 = cx2 - fcx, dy2 = cy2 - fcy;
-    return { i: ci, d2: dx2 * dx2 + dy2 * dy2 };
+    // Longitude wraps (globe-fixes pass): the distance that
+    // decides grown-vs-blob is the wrapped distance, so a tree
+    // two cells across the seam is two cells away, not 124.
+    var dx2 = cx2 - fcx; dx2 -= n * Math.round(dx2 / n);
+    var dy2 = cy2 - fcy;
+    return { i: ci, d2: dx2 * dx2 + dy2 * dy2, occ: 0 };
   });
+  // The second crown in a dense cell gets its own occurrence
+  // number (globe-fixes pass): candidates arrive in scan order,
+  // so occurrence is a stable per-cell property, and every hash
+  // below keys on it — the twin no longer coincides with the
+  // first crown, and nothing keys on the focus-sort rank (oc),
+  // which used to re-roll far trees' presence and rotation on
+  // every refocus.
+  var occSeen = {};
+  for (var oi = 0; oi < order.length; oi++) {
+    var ok2 = order[oi].i;
+    order[oi].occ = occSeen[ok2] || 0;
+    occSeen[ok2] = order[oi].occ + 1;
+  }
   order.sort(function (a, b) { return a.d2 - b.d2; });
   var frac = Math.min(1, Q.trees / Math.max(1, cand.length));
   placedTrees = 0; grownPlaced = 0;
@@ -2219,10 +2342,11 @@ function buildFlora() {
   for (var oc = 0; oc < order.length && placedTrees < MAXT; oc++) {
     i = order[oc].i;
     x = i % n; y = (i / n) | 0;
-    var h1 = latticeHash(x * 3 + oc, y * 7, seed ^ 0x5eed);
-    var jx = latticeHash(x, y, seed + 101), jz = latticeHash(x, y, seed + 202);
+    var occ = order[oc].occ; // 0 = the cell's first crown, 1 = its dense-stand twin
+    var h1 = latticeHash(x * 3 + occ * 7919, y * 7 + occ * 104729, seed ^ 0x5eed);
+    var jx = latticeHash(x + occ * 57, y + occ * 31, seed + 101), jz = latticeHash(x + occ * 31, y + occ * 57, seed + 202);
     var gx = x + (jx - 0.5) * 0.8, gy = y + (jz - 0.5) * 0.8;
-    var ts = (0.8 + latticeHash(x, y, seed + 303) * 0.9) * (0.7 + w.vegetation[i] * 0.5);
+    var ts = (0.8 + latticeHash(x + occ * 57, y + occ * 31, seed + 303) * 0.9) * (0.7 + w.vegetation[i] * 0.5);
     // Polar thinning (globe pass): forest thins toward the
     // poles, where the grid's pinch would otherwise crowd a
     // whole latitude of trees into a shrinking ring.
@@ -2231,11 +2355,11 @@ function buildFlora() {
     surfPos(gx, gy, elevAt(gx, gy) - 0.06, dummy.position);
     basisQuat(gx, gy, dummy.quaternion);
     dummy.rotateY(h1 * 6.283);
-    dummy.scale.set(ts * GK, ts * GK * (0.9 + latticeHash(x, y, seed + 404) * 0.35), ts * GK);
+    dummy.scale.set(ts * GK, ts * GK * (0.9 + latticeHash(x + occ * 57, y + occ * 31, seed + 404) * 0.35), ts * GK);
     dummy.updateMatrix();
     // Crown colour: arid olive -> deep green by the cell's own
     // moisture, jittered per tree by the seeded hash.
-    var mo = w.moisture[i], jt = (latticeHash(x, y, seed + 505) - 0.5) * 0.10;
+    var mo = w.moisture[i], jt = (latticeHash(x + occ * 57, y + occ * 31, seed + 505) - 0.5) * 0.10;
     tmpColor.setRGB(
       clamp(lerp(0.40, 0.13, mo) + jt, 0, 1),
       clamp(lerp(0.38, 0.30, mo) + jt, 0, 1),
@@ -2254,7 +2378,7 @@ function buildFlora() {
     var grownHere = false;
     if (grownSets.length && order[oc].d2 < grownR * grownR && grownPlaced < grownCapTotal) {
       var base = mo < 0.36 ? 4 : mo > 0.64 ? 0 : 2; // dry -> stunted pair, wet -> tall pair, else mid pair
-      var arch = base + (latticeHash(x, y, seed + 909) < 0.5 ? 0 : 1);
+      var arch = base + (latticeHash(x + occ * 57, y + occ * 31, seed + 909) < 0.5 ? 0 : 1);
       if (grownCounts[arch] < GROWN_ARCH_CAP) {
         grownSets[arch].branches.setMatrixAt(grownCounts[arch], dummy.matrix);
         grownSets[arch].canopies.setMatrixAt(grownCounts[arch], dummy.matrix);
@@ -2347,8 +2471,83 @@ function sunState() {
   var warmF = clamp(1 - Math.abs(ch - 7.2) / 2.4, 0, 1) * 0.55 + clamp(1 - Math.abs(ch - 17.8) / 2.4, 0, 1);
   return { ch: ch, dayT: dayT, warmF: warmF };
 }
+// ---------- local sun (globe-fixes pass) ----------
+// A planet has no single time of day. The sun's direction is
+// fixed by the global clock (sunDirAt), and every place's light
+// is that direction read against the place's own up: the local
+// sun elevation, dot(U, sunDir). Sky, fog, water, hemisphere
+// light and the creatures' activity all read LOCAL quantities
+// now — the camera's place for what you see, each creature's
+// own place for how it behaves. Before this pass they read one
+// global hour, so the far side of the planet sat in full-day
+// sky while its sun was 27 degrees below its horizon.
+//
+// CONVENTION — local hour at longitude: localHour(gx) =
+// continuousHour() - gx / n * 24, wrapped to [0, 24). The
+// anchor is longitude 0 (gx = 0), which keeps the global hour:
+// that is the meridian the rotating sun stands over at global
+// noon, and the meridian a half-turn away (gx = n/2) is in
+// geometric night at that moment, so it reads 0 there. A
+// quarter-turn from the anchor is six hours earlier. Because
+// the sun now rotates about the pole at the same rate the
+// convention counts, the label is exact at every hour, not
+// just noon and midnight: local noon at gx is the moment the
+// sun's rotation reaches that meridian. The HUD clock names
+// the local hour at the camera's longitude by this
+// convention, so the word over the scene matches the light
+// in it.
+function sunPathDir(ch, out) { // the sun's direction for a global hour: a full rotation about the polar axis
+  // The pre-globe sun path was an arc over one hemisphere
+  // (x/z arc, z fixed at +0.5): on a sphere that leaves the
+  // +z-facing side in permanent day and the far side in
+  // permanent night, which the old global sky papered over.
+  // A globe's sun must go all the way around: this vector
+  // rotates about the polar (Y) axis with a fixed axial tilt,
+  // and at global noon it is exactly the shipped noon vector
+  // (0, 0.894, 0.447), so the day side's light is unchanged.
+  // Every longitude now gets a full day: local noon at gx
+  // happens when the rotation reaches it, which is precisely
+  // the local-hour convention below.
+  var a = (ch - 12) / 24 * Math.PI * 2;
+  out.set(Math.sin(a) * 0.447, 0.894, Math.cos(a) * 0.447);
+  return out.normalize();
+}
+function sunDirAt(ch, out) { // the LIGHT's direction: the rotating sun itself
+  // The flat build lerped this to a fixed moon vector at global
+  // night; on a globe that stole the far side's noon. The
+  // rotating sun IS the light at all hours — where it is below
+  // your horizon you are in night, lit only by the hemisphere
+  // ambient, exactly as the local sky says.
+  return sunPathDir(ch, out);
+}
+function localHourAt(gx) {
+  var n = W.world.size;
+  var h = W.continuousHour() - gx / n * 24;
+  return ((h % 24) + 24) % 24;
+}
+var _sdTmp = null; // allocated in init()
+function localSunAt(gx, gy) { // { elev, dayT, warmF } for one place, from the sun's rotating vector
+  sunPathDir(W.continuousHour(), _sdTmp);
+  frameAt(gx, gy, _fr2);
+  var e = _fr2.U.dot(_sdTmp);
+  var dayT = clamp(e * 2.2 + 0.52, 0, 1); // calibrated: local noon ~1, terminator ~0.5, deep night 0
+  var lh = localHourAt(gx);
+  var warmF = clamp(1 - Math.abs(lh - 7.2) / 2.4, 0, 1) * 0.55 + clamp(1 - Math.abs(lh - 17.8) / 2.4, 0, 1);
+  return { elev: e, dayT: dayT, warmF: warmF };
+}
 function updateSkyAndSun(now) {
-  var st = sunState(), dayT = st.dayT, warmF = st.warmF;
+  var st = sunState();
+  // The directional light keeps the GLOBAL sun: its position is
+  // the sun's true direction in space, and per-surface shading
+  // was always correct on a globe. Its brightness and colour
+  // follow the global day so the lit side reads lit.
+  sunDirAt(st.ch, _sunDir);
+  _sdTmp.copy(_sunDir);
+  // Everything ambient reads the CAMERA's local sun (globe-
+  // fixes pass): stand on the night side and the sky, fog,
+  // water and hemisphere light are night there, whatever the
+  // global clock says.
+  var dayT = camLocal.dayT, warmF = camLocal.warmF;
   _top.copy(SKY.nightTop).lerp(SKY.dayTop, dayT);
   _hor.copy(SKY.nightHor).lerp(SKY.dayHor, dayT).lerp(SKY.duskHor, warmF * 0.75 * clamp(dayT * 1.7, 0, 1));
   _bot.copy(SKY.nightBot).lerp(SKY.dayBot, dayT);
@@ -2356,19 +2555,20 @@ function updateSkyAndSun(now) {
   skyMat.uniforms.mid.value.copy(_hor);
   skyMat.uniforms.bot.value.copy(_bot);
   scene.fog.color.copy(_hor);
-  // Sun path: rises east (6h), crosses south, sets west (18h) —
-  // the same cycle the 2D light pass shaded by. By night the
-  // directional light becomes the moon, dim and cool.
-  var elA = (st.ch - 6) / 12 * Math.PI;
-  _sunDir.set(Math.cos(elA) * 0.85, Math.sin(elA), 0.5);
-  if (dayT < 0.98) _sunDir.lerp(_moonDir, 1 - dayT);
-  _sunDir.normalize();
   sun.position.copy(_sunDir).multiplyScalar(560);
-  sun.intensity = lerp(0.22, 1.35, dayT);
-  sun.color.setRGB(1, 1, 1).lerp(tmpColor.setRGB(1.0, 0.68, 0.40, THREE.SRGBColorSpace), warmF * 0.65 * dayT);
-  if (dayT < 0.5) sun.color.lerp(tmpColor.setRGB(0.62, 0.72, 0.95, THREE.SRGBColorSpace), (0.5 - dayT) * 1.2);
+  // The directional light is the planet's one sun: constant
+  // strength and colour (globe-fixes pass). Per-place day and
+  // night come from each surface's own angle to it, which is
+  // the whole point of a globe; the old global-hour dimming
+  // and moon tint belonged to the flat world's single sky.
+  sun.intensity = 1.35;
+  sun.color.setRGB(1, 1, 1);
   hemi.intensity = lerp(0.20, 0.55, dayT);
   hemi.color.copy(_top).lerp(tmpColor.setRGB(1, 1, 1), 0.35);
+  // The hemisphere rig stands over the CAMERA's ground, not the
+  // world's +Y (globe-fixes pass): its sky colour comes from
+  // above your head, its ground colour from under your feet.
+  hemi.position.copy(camera.position).addScaledVector(_fr.U, 100);
   // Water mirrors the sky — the pass-2 reflection palette,
   // verbatim: steel blue at noon, gold at dawn/dusk, near-black
   // at night. Opacity breathes a little (visual only).
@@ -2391,19 +2591,49 @@ function resetView(snap) {
     bw = Math.max(20, bb.x1 - bb.x0 + 1); bh = Math.max(20, bb.y1 - bb.y0 + 1);
   }
   tgtG.set(cx - n / 2, 0, cy - n / 2);
-  sphG.r = 235; // world units from the surface point: the whole planet in frame
+  // The whole planet in frame (globe-fixes pass): the planet's
+  // angular half-size from the camera is ~25.5 degrees, but a
+  // portrait phone's horizontal half-FOV is only ~13.5-16.3
+  // degrees, so at the old fixed radius the globe was clipped
+  // left and right on exactly the screens it is most used on.
+  // The default radius now grows until the planet fits the
+  // NARROWER of the two half-FOVs; on landscape (and any wide
+  // screen) the factor is 1 and nothing changes.
+  var aspect = (renderer && renderer.domElement && renderer.domElement.clientWidth)
+    ? renderer.domElement.clientWidth / Math.max(1, renderer.domElement.clientHeight)
+    : window.innerWidth / Math.max(1, window.innerHeight);
+  var halfV = 27.5 * Math.PI / 180; // camera fov 55
+  var halfH = Math.atan(Math.tan(halfV) * aspect);
+  var halfMin = Math.min(halfV, halfH);
+  var fitK = clamp(Math.sin(25.5 * Math.PI / 180) / Math.sin(halfMin), 1, 2.2);
+  sphG.r = 235 * fitK; // world units from the surface point
   sphG.th = 0.85; sphG.ph = 0.99;
   if (snap) { sph.r = sphG.r; sph.th = sphG.th; sph.ph = sphG.ph; tgt.copy(tgtG); }
 }
+function wrapTgtX(x) { // tgtG.x in its canonical range [-n/2, n/2): longitude is a circle (globe-fixes pass)
+  var n = W.world.size;
+  return x - n * Math.floor((x + n / 2) / n);
+}
 function panBy(dxPx, dyPx) {
-  var s = sph.r * 0.0016;
+  var n = W.world.size;
+  // Pan speed in CELLS shrinks toward the poles (globe-fixes
+  // pass): a longitude cell covers cos(lat) of its equatorial
+  // ground arc, so the cell step is divided by cos(lat) —
+  // clamped to [0.3, 1] of the equatorial step — to cover
+  // similar GROUND distance at every latitude. (The audit's
+  // direction was inverted: fixed cell steps covered ~6.8x
+  // LESS ground near the poles, not more.)
+  var lat = latOf(clamp(tgtG.z + n / 2, 0, n - 1));
+  var s = sph.r * 0.0016 * clamp(Math.cos(lat), 0.3, 1);
   var rx = Math.cos(sph.th), rz = -Math.sin(sph.th);       // camera right, on the ground
   var fx = -Math.sin(sph.th), fz = -Math.cos(sph.th);      // camera forward, on the ground
   tgtG.x += -rx * dxPx * s + fx * dyPx * s;
   tgtG.z += -rz * dxPx * s + fz * dyPx * s;
-  var lim = W.world.size * 0.8;
-  tgtG.x = clamp(tgtG.x, -lim, lim);
-  tgtG.z = clamp(tgtG.z, -lim, lim);
+  // Longitude wraps; latitude clamps to the grid, so there is
+  // no dead band of input past the poles (globe-fixes pass:
+  // before, 38 cells of pan past each pole changed nothing).
+  tgtG.x = wrapTgtX(tgtG.x);
+  tgtG.z = clamp(tgtG.z, -n / 2, n / 2 - 1);
 }
 var raycaster = null, ndc = null;
 function pickCell(ev) {
@@ -2420,6 +2650,7 @@ function pickCell(ev) {
 var pointers3 = new Map();
 var lastPinch3 = 0, lastMid3 = null, painting3 = false, downInfo = null;
 var lastTap3 = 0, pendingInspect3 = 0; // touch double-tap reset: a first tap's inspect waits out the double-tap window
+var pendingStamp3 = 0; // a paint pointerdown's stamp, deferred until the gesture proves single-finger (globe-fixes pass)
 function bindControls() {
   var el = renderer.domElement;
   el.addEventListener('pointerdown', function (ev) {
@@ -2427,8 +2658,26 @@ function bindControls() {
     pointers3.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
     if (pointers3.size === 1) {
       downInfo = { moved: 0, t: performance.now() };
-      if (W.tool !== 'inspect') { painting3 = true; var c = pickCell(ev); if (c) W.stampAt(c); }
-    } else { painting3 = false; }
+      if (W.tool !== 'inspect') {
+        // Do NOT stamp yet (globe-fixes pass): a pinch begun in
+        // paint mode used to stamp once at the first touch,
+        // because the stamp fired on pointerdown before the
+        // second finger could arrive. The stamp is deferred to
+        // the first move (a drag paints, as before) or to
+        // pointer-up (a tap paints, as before); a second
+        // pointer cancels it outright.
+        painting3 = true;
+        var sx = ev.clientX, sy = ev.clientY;
+        if (pendingStamp3) clearTimeout(pendingStamp3);
+        pendingStamp3 = setTimeout(function () {
+          pendingStamp3 = 0;
+          if (painting3 && pointers3.size === 1) { var c = pickCell({ clientX: sx, clientY: sy }); if (c) W.stampAt(c); }
+        }, 90);
+      }
+    } else {
+      painting3 = false;
+      if (pendingStamp3) { clearTimeout(pendingStamp3); pendingStamp3 = 0; }
+    }
   });
   el.addEventListener('pointermove', function (ev) {
     if (!pointers3.has(ev.pointerId)) return;
@@ -2447,7 +2696,16 @@ function bindControls() {
       lastPinch3 = dist; lastMid3 = mid;
       return;
     }
-    if (painting3) { var c = pickCell(ev); if (c) W.stampAt(c); return; }
+    if (painting3) {
+      // The first move fires any stamp still deferred from the
+      // pointerdown, at the DOWN point, then paints on as
+      // before (globe-fixes pass).
+      if (pendingStamp3) {
+        clearTimeout(pendingStamp3); pendingStamp3 = 0;
+        var c0 = pickCell({ clientX: prev.x, clientY: prev.y }); if (c0) W.stampAt(c0); // prev is the down point on the first move
+      }
+      var c = pickCell(ev); if (c) W.stampAt(c); return;
+    }
     if (!ev.buttons) return;
     if (ev.buttons === 2 || ev.shiftKey) { panBy(dx, dy); return; }
     sphG.th -= dx * 0.0052;
@@ -2458,7 +2716,18 @@ function bindControls() {
     pointers3.delete(ev.pointerId);
     if (pointers3.size < 2) { lastPinch3 = 0; lastMid3 = null; }
     if (pointers3.size === 0) {
-      if (painting3) { painting3 = false; if (W.saveWorld) W.saveWorld(); }
+      if (painting3) {
+        painting3 = false;
+        // A tap that never moved still paints (globe-fixes
+        // pass): fire the deferred stamp at the up point
+        // before saving, exactly the cell the old pointerdown
+        // stamp would have hit.
+        if (pendingStamp3) {
+          clearTimeout(pendingStamp3); pendingStamp3 = 0;
+          var c9 = pickCell(ev); if (c9) W.stampAt(c9);
+        }
+        if (W.saveWorld) W.saveWorld();
+      }
       else if (wasTap && W.tool === 'inspect') {
         var nowT = performance.now();
         if (nowT - lastTap3 < 420) { // second tap inside the window: reset the view
@@ -2521,7 +2790,14 @@ function frame(now) {
   sph.r += (sphG.r - sph.r) * k;
   sph.th += (sphG.th - sph.th) * k;
   sph.ph += (sphG.ph - sph.ph) * k;
-  tgt.x += (tgtG.x - tgt.x) * k;
+  // The target eases along the SHORTEST longitude delta
+  // (globe-fixes pass): across the seam the goal may sit a
+  // world away in raw numbers while being two cells away on
+  // the planet, and the camera must glide the short way.
+  var n2 = w.size;
+  var tdx = tgtG.x - tgt.x; tdx -= n2 * Math.round(tdx / n2);
+  tgt.x += tdx * k;
+  tgt.x = wrapTgtX(tgt.x);
   tgt.z += (tgtG.z - tgt.z) * k;
   var n = w.size;
   // The look-at point rides the surface (or the water lying on
@@ -2550,6 +2826,18 @@ function frame(now) {
   _look.copy(_camT).addScaledVector(_fr.U, 1.2);
   camera.lookAt(_look);
   if (skyMat) skyMat.uniforms.uUp.value.copy(_fr.U);
+  // The view's local sun for this frame (globe-fixes pass):
+  // the sun vector for the global hour, read against the ground
+  // at the view's CENTRE (the target cell). At ground level the
+  // camera stands on that cell anyway; from orbit the camera
+  // sits far off the target's radial line, and it is the place
+  // you are looking at whose day or night fills the screen.
+  // Ambient light, sky and the HUD clock all speak this local
+  // language.
+  sunDirAt(W.continuousHour(), _sdTmp);
+  var cl2 = localSunAt(tcx, tcy);
+  camLocal.gx = tcx; camLocal.gy = tcy;
+  camLocal.elev = cl2.elev; camLocal.dayT = cl2.dayT; camLocal.warmF = cl2.warmF;
   updateSkyAndSun(now);
   updateArrival(Math.min(0.1, dt / 1000));
   maybeRefocusFlora(now);
@@ -2599,7 +2887,9 @@ function updateArrival(dtSec) {
 // once the view has moved on — never mid-gesture, never per frame.
 function maybeRefocusFlora(now) {
   if (!trunks) return;
-  var d = Math.hypot(tgtG.x - floraFocus.x, tgtG.z - floraFocus.z);
+  var mdx = tgtG.x - floraFocus.x, mn = W.world.size;
+  mdx -= mn * Math.round(mdx / mn); // wrapped, like everything else (globe-fixes pass)
+  var d = Math.hypot(mdx, tgtG.z - floraFocus.z);
   if ((d > 9 || focusBand() !== floraFocus.band) && now - lastFocusBuild > 900) {
     lastFocusBuild = now;
     buildFlora();
@@ -2762,10 +3052,17 @@ function buildGrass() {
   if (!grassMesh || !dummy) return;
   var w = W.world, n = w.size;
   var fx = floraFocus.x + n / 2, fz = floraFocus.z + n / 2;
-  var x0 = Math.max(1, Math.floor(fx - GRASS_R)), x1 = Math.min(n - 2, Math.ceil(fx + GRASS_R));
+  // Longitude wraps (globe-fixes pass): the window walks raw
+  // offsets around the focus and reads each cell by its wrapped
+  // index, so grass grows across the seam exactly as it does in
+  // the interior. Before, a focus past the edge made the window
+  // empty by construction and no grass was built at all.
+  var xi0 = Math.floor(fx - GRASS_R), xi1 = Math.ceil(fx + GRASS_R);
   var y0 = Math.max(1, Math.floor(fz - GRASS_R)), y1 = Math.min(n - 2, Math.ceil(fz + GRASS_R));
   var count = 0;
-  for (var y = y0; y <= y1 && count < GRASS_MAX; y++) for (var x = x0; x <= x1 && count < GRASS_MAX; x++) {
+  for (var y = y0; y <= y1 && count < GRASS_MAX; y++) for (var xr = xi0; xr <= xi1 && count < GRASS_MAX; xr++) {
+    var x = ((xr % n) + n) % n;
+    if (x < 1 || x > n - 2) continue;
     var i = y * n + x;
     if (w.waterDepth[i] > 0.04 || w.elevation[i] < 0.35 || w.snowIce[i] > 0.25) continue;
     var dens = (w.vegType[i] === 2 ? w.vegetation[i] * 0.35 : w.vegetation[i]) * clamp(w.moisture[i] * 1.7, 0.12, 1);
@@ -2798,18 +3095,24 @@ function buildGrass() {
   if (grassMesh.instanceColor) grassMesh.instanceColor.needsUpdate = true;
 }
 
-// ---------- the activity rhythm: life keeps the sun's hours ----------
-function birdActivity(ch) {
-  var dawn = Math.exp(-Math.pow(ch - 7.0, 2) / 1.7);
-  var dusk = Math.exp(-Math.pow(ch - 18.3, 2) / 1.7);
-  var day = clamp(Math.sin((ch - 6) / 12 * Math.PI), 0, 1);
-  return clamp(day * 0.22 + Math.max(dawn, dusk), 0, 1); // busy at dawn/dusk, a lull at noon, gone at night
+// ---------- the activity rhythm: life keeps its OWN sun ----------
+// The curves used to read one global hour. On a globe there is
+// no such thing (globe-fixes pass): activity now reads the
+// LOCAL SUN ELEVATION at the creature's own place — busy when
+// the sun is near the horizon (dawn and dusk are the same
+// elevation), a lull at local noon, still at local night. The
+// numbers are tuned to land where the old hour curves landed
+// at the equator: birds 0.22 at noon and ~0 at night, the herd
+// 0.45 at noon and ~0.10 at night.
+function birdActivityElev(e) {
+  var day = clamp(e * 3, 0, 1);
+  var horizon = Math.exp(-Math.pow(e / 0.18, 2)) * clamp((e + 0.35) / 0.2, 0, 1); // the dawn/dusk band, fading into deep night
+  return clamp(day * 0.22 + horizon * 0.9, 0, 1);
 }
-function herdActivity(ch) {
-  var dawn = Math.exp(-Math.pow(ch - 7.3, 2) / 2.6);
-  var dusk = Math.exp(-Math.pow(ch - 18.0, 2) / 2.6);
-  var day = clamp(Math.sin((ch - 6) / 12 * Math.PI), 0, 1);
-  return clamp(0.10 + day * 0.35 + Math.max(dawn, dusk) * 0.75, 0, 1); // grazes on, slower at noon, near-still at night
+function herdActivityElev(e) {
+  var day = clamp(e * 2.2, 0, 1);
+  var horizon = Math.exp(-Math.pow(e / 0.22, 2)) * clamp((e + 0.4) / 0.2, 0, 1);
+  return clamp(0.10 + day * 0.35 + horizon * 0.75, 0, 1);
 }
 
 // ---------- birds: silhouettes on coded flight ----------
@@ -2942,8 +3245,11 @@ function nearestDryCell(cx, cy, maxR) {
   for (var r = 0; r <= maxR; r++) {
     for (var dy = -r; dy <= r; dy++) for (var dx = -r; dx <= r; dx++) {
       if (Math.max(Math.abs(dx), Math.abs(dy)) !== r) continue;
-      var x = Math.round(cx) + dx, y = Math.round(cy) + dy;
-      if (x < 1 || y < 1 || x >= n - 1 || y >= n - 1) continue;
+      // Longitude wraps in the search (globe-fixes pass): dry
+      // ground just across the seam is dry ground. Latitude
+      // still clamps — the poles are real edges.
+      var x = ((Math.round(cx) + dx) % n + n) % n, y = Math.round(cy) + dy;
+      if (y < 1 || y >= n - 1) continue; // x needs no bound: wrapped, every column is interior on a globe
       if (!cellWet(x, y)) return { x: x, y: y };
     }
   }
@@ -3131,9 +3437,22 @@ function buildLifeMeshes() { buildBirds(); buildHerd(); }
 function updateLife(dt, now) {
   lifeT += dt;
   swayUniform.value = now * 0.001;
-  var ch = W.continuousHour();
-  updateBirds(dt, birdActivity(ch));
-  updateHerd(dt, herdActivity(ch));
+  // Activity is LOCAL now (globe-fixes pass): each creature
+  // keeps the sun of its own place, read as the local sun
+  // ELEVATION there, not the planet's one global clock.
+  // _sdTmp holds this frame's sun direction (frame() sets it
+  // before updateSkyAndSun); recompute it if this is somehow
+  // called first.
+  if (!_sdTmp) _sdTmp = new THREE.Vector3();
+  sunDirAt(W.continuousHour(), _sdTmp);
+  var n = W.world.size;
+  // The flock reads the CAMERA's local sun: it is placed, seen
+  // and heard around where you stand. (Per-bird suns would
+  // split one flock across two skies.)
+  updateBirds(dt, birdActivityElev(localSunAt(camLocal.gx, camLocal.gy).elev));
+  var hAct = 0;
+  if (herd.home) hAct = herdActivityElev(localSunAt(herd.home.x, herd.home.y).elev);
+  updateHerd(dt, hAct);
 }
 
 // ---------- boot probe (headless verification hook) ----------
@@ -3288,6 +3607,7 @@ function init() {
   tmpColor = new THREE.Color();
   _wv = new THREE.Vector3();
   _camT = new THREE.Vector3(); _camOff = new THREE.Vector3(); _look = new THREE.Vector3();
+  _sdTmp = new THREE.Vector3();
   var trunkGeo = new THREE.CylinderGeometry(0.10, 0.16, 1.15, 5);
   trunkGeo.translate(0, 0.575, 0);
   var crownGeo = new THREE.IcosahedronGeometry(1.3, 1);
@@ -3360,6 +3680,16 @@ try {
   loadPhotoTextures();
   W.__em3d = {
     frame: frame,
+    localHour: function () { return localHourAt(camLocal.gx); }, // the camera's local hour (globe-fixes pass); the HUD clock names this
+    debug: function () { // headless verification hook (globe-fixes pass): live internals, inert in normal use
+      return { tgtG: { x: tgtG.x, z: tgtG.z }, tgt: { x: tgt.x, z: tgt.z }, sph: { r: sph.r, th: sph.th, ph: sph.ph },
+               camLocal: camLocal, localHour: localHourAt(camLocal.gx), grass: grassCount, grown: grownPlaced, trees: placedTrees,
+               aspect: camera.aspect, herdState: herd.state, arrival: arrivalF };
+    },
+    setFocus: function (gx, gy) { // headless hook: put the camera target on a cell, snapped (no easing)
+      var n = W.world.size;
+      tgtG.set(gx - n / 2, 0, gy - n / 2); tgt.copy(tgtG);
+    },
     resetView: function () { resetView(false); },
     goGround: function () { // stand in the herd's meadow, for headless checks
       if (herd.home) { tgtG.set(herd.wx + 7, 0, herd.wz + 5); sphG.r = 10; sphG.ph = 1.38; sphG.th = 2.2; }

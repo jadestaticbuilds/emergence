@@ -1869,7 +1869,7 @@ function camCellOf(p) { // a world-space point -> the grid cell beneath it (gx i
   var lon = Math.atan2(p.x, p.z); if (lon < 0) lon += Math.PI * 2;
   return { gx: lon / (Math.PI * 2) * n, gy: clamp((0.5 - lat / Math.PI) * (n - 1), 0, n - 1) };
 }
-var _camT = null, _camOff = null, _look = null; // allocated in init()
+var _camT = null, _camOff = null, _look = null, _camA = null; // allocated in init()
 var camLocal = { gx: 64, gy: 64, elev: 1, dayT: 1, warmF: 0 }; // the local sun at the view's centre, refreshed in frame()
 
 // ============================================================
@@ -2667,8 +2667,27 @@ function resetView(snap) {
   var halfV = 27.5 * Math.PI / 180; // camera fov 55
   var halfH = Math.atan(Math.tan(halfV) * aspect);
   var halfMin = Math.min(halfV, halfH);
-  var fitK = clamp(Math.sin(25.5 * Math.PI / 180) / Math.sin(halfMin), 1, 2.2);
-  sphG.r = 235 * fitK; // world units from the surface point
+  // Ladder fix (Dec 23, 2026): the old fit scaled the SURFACE
+  // distance by a sine ratio, but the camera's distance from the
+  // planet CENTRE is r + surface radius, so the ratio under-fit
+  // portrait phones (the globe-fixes probe's own arithmetic put
+  // the half-angle at 25.5 degrees against a 13.5 degree
+  // portrait half-FOV). The fit is now done honestly: measure
+  // this world's true bounding radius (terrain relief included,
+  // every second cell is plenty), then set the radius so the
+  // whole globe, plus a small margin, fits the NARROWER
+  // half-FOV measured from the centre, which is where the
+  // orbital anchor now sits (see frame()).
+  var boundR = PR + 4;
+  for (var by = 0; by < n; by += 2) for (var bx = 0; bx < n; bx += 2) {
+    var rr2 = surfRadius(bx, by, elevAt(bx, by));
+    if (rr2 > boundR) boundR = rr2;
+  }
+  boundR = boundR * 1.03 + 2;
+  lastBoundR = boundR;
+  var centreDist = boundR / Math.sin(halfMin);
+  var surfRt = surfRadius(cx, cy, groundAt(cx, cy));
+  sphG.r = clamp(centreDist - surfRt, 150, 850); // sph.r is measured from the surface point
   sphG.th = 0.85; sphG.ph = 0.99;
   if (snap) { sph.r = sphG.r; sph.th = sphG.th; sph.ph = sphG.ph; tgt.copy(tgtG); }
 }
@@ -2870,9 +2889,24 @@ function frame(now) {
   var tcx = tgt.x + n / 2, tcy = tgt.z + n / 2;
   surfPos(tcx, tcy, groundAt(tcx, tcy), _camT);
   frameAt(tcx, tcy, _fr);
+  // Ladder fix (Dec 23, 2026): the opening view anchored on the
+  // target SURFACE cell, so the planet's centre sat far below
+  // the screen's centre and the globe hung in the lower half of
+  // the frame under a sky of empty blue (the user's phone shot:
+  // disc centre ~170px low on an 844px frame). In the orbital
+  // band the anchor now blends to the planet CENTRE: the globe
+  // opens centred and whole, and surface focus takes over
+  // smoothly as he descends (blend completes by r=120, well
+  // above the ground bands, so standing in a place is exactly
+  // the old behaviour). The offset length grows by the anchor's
+  // own radius as it sinks to the centre, so the camera keeps
+  // its distance from the surface it is looking at.
+  var orbB = sstep(120, 200, sph.r);
+  _camA.copy(_camT).multiplyScalar(1 - orbB);
+  var offR = sph.r + orbB * _camT.length();
   var sp = Math.sin(sph.ph);
-  _camOff.set(sph.r * sp * Math.sin(sph.th), sph.r * Math.cos(sph.ph), sph.r * sp * Math.cos(sph.th));
-  camera.position.copy(_camT)
+  _camOff.set(offR * sp * Math.sin(sph.th), offR * Math.cos(sph.ph), offR * sp * Math.cos(sph.th));
+  camera.position.copy(_camA)
     .addScaledVector(_fr.E, _camOff.x)
     .addScaledVector(_fr.U, _camOff.y)
     .addScaledVector(_fr.S, _camOff.z);
@@ -2885,7 +2919,7 @@ function frame(now) {
   var curR = camera.position.length();
   if (curR < reqR) camera.position.multiplyScalar(reqR / curR);
   camera.up.copy(_fr.U); // up is the local up, so the horizon sits level when you stand
-  _look.copy(_camT).addScaledVector(_fr.U, 1.2);
+  _look.copy(_camA).addScaledVector(_fr.U, 1.2 * (1 - orbB)); // at orbit the look point IS the centre (ladder fix)
   camera.lookAt(_look);
   if (skyMat) skyMat.uniforms.uUp.value.copy(_fr.U);
   // The view's local sun for this frame (globe-fixes pass):
@@ -2955,6 +2989,10 @@ function frame(now) {
 //   fields; SIM_CORE is untouched.
 // ============================================================
 var ladderOrbit = false;        // camera in the orbital band (sph.r > 175)
+var lastBoundR = 0;             // measured planet bounding radius from the last resetView (ladder fix)
+var skinOceanAvg = null;        // mean deep-water colour of the current skin bake (ladder fix)
+var floraFadeCur = -1;          // last applied flora altitude fade (ladder fix)
+var _wTarget = null;            // water colour target temp (allocated in buildLadder)
 var skinWCur = 0;               // smoothed skin weight actually fed to the shader
 var skinReady = false;          // first skin bake has landed
 var reducedMotion = !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
@@ -3233,6 +3271,21 @@ function bakeSkin() {
     skinFadeT = 1;
   }
   skinPixels = skinCtx.getImageData(0, 0, SKIN_W, SKIN_H).data;
+  // Ladder fix: the mean deep-water colour of THIS bake, so the
+  // water material can wear the skin's own ocean at orbit (see
+  // updateLadder). Sampled from the bake at each deep cell's
+  // texel; falls back to the classifier's deep endpoint.
+  {
+    var oR = 0, oG = 0, oB = 0, oN = 0;
+    for (var oi = 0; oi < n * n; oi++) {
+      if (w.waterDepth[oi] < 2) continue;
+      var ox = oi % n, oy = (oi / n) | 0;
+      var opx = clamp(Math.floor(ox / n * SKIN_W), 0, SKIN_W - 1), opy = clamp(Math.floor(oy / n * SKIN_H), 0, SKIN_H - 1);
+      var oq = (opy * SKIN_W + opx) * 4;
+      oR += skinPixels[oq]; oG += skinPixels[oq + 1]; oB += skinPixels[oq + 2]; oN++;
+    }
+    skinOceanAvg = oN > 20 ? [Math.round(oR / oN), Math.round(oG / oN), Math.round(oB / oN)] : [18, 50, 72];
+  }
   skinWorld = w; skinVersion = W.worldVersion; skinBakeAt = performance.now();
   skinReady = true;
 }
@@ -3536,6 +3589,7 @@ function updateMarkers() {
 function buildLadder() {
   ladderU.uReducedW.value = reducedMotion ? 1 : 0;
   if (photoUniforms) photoUniforms.uNoise.value = makeNoiseTexture();
+  _wTarget = new THREE.Color();
   _sd2 = new THREE.Vector3();
   _pv = new THREE.Vector3();
   _mv = new THREE.Vector3();
@@ -3590,6 +3644,57 @@ function buildLadder() {
   buildPoints();
   ensureMarkerPool();
 }
+
+// ---------- flora altitude fade (ladder fix, Dec 23, 2026) ----------
+// The ladder pass suspended flora REBUILDS at orbit but left the
+// already-built forest on the surface: from the opening view the
+// blob crowns massed as dark blobs and hundreds of rocks read as
+// debris floating around the disc (the user's phone shot). The
+// flora now fades OUT by altitude across the upper descent band
+// and is fully hidden (visible = false) in the orbital band.
+// Method: a radial sink. Every flora mesh is scaled about the
+// planet centre, so as the factor drops the instances shrink
+// toward the centre and slip under the surface they stand on;
+// descending, the forest grows back out of the ground across the
+// band, before any single tree is readable, so there is no pop.
+// Opacity fading was rejected: these are opaque instanced
+// materials, and transparent instancing would ghost against the
+// terrain and keep casting full shadows while invisible. The
+// sink is one transform per mesh, free per frame. Grass needs no
+// fade of its own (it is arrival-gated, a stricter altitude gate
+// than this band) but takes the same scale for uniformity; it is
+// exactly 1 whenever grass can be seen.
+function applyFloraFade() {
+  // The applied fade is SMOOTHED toward the altitude target
+  // (0.22 per frame, the same discipline as the skin weight):
+  // the target is a pure function of sph.r, and sph itself can
+  // jump most of the way to a new goal in one frame of a hard
+  // pinch, which would grow the whole forest in a single frame.
+  // Smoothing bounds the per-frame change no matter how the
+  // goal moves. First call snaps: the boot state is already the
+  // correct one for wherever the camera starts.
+  var target = floraFadeTarget();
+  if (floraFadeCur < 0) floraFadeCur = target;
+  else {
+    floraFadeCur += (target - floraFadeCur) * 0.22;
+    if (Math.abs(target - floraFadeCur) < 0.003) floraFadeCur = target;
+  }
+  var f = floraFadeCur;
+  var s = 1 - (1 - f) * 0.26; // at f=0 the tallest crown sinks ~24 units at the surface: fully under
+  var vis = f > 0.02;
+  function gate(mesh) { if (mesh) { mesh.visible = vis; mesh.scale.setScalar(s); } }
+  gate(trunks); gate(crowns); gate(rocksMesh);
+  if (grownSets) for (var gi = 0; gi < grownSets.length; gi++) { gate(grownSets[gi].branches); gate(grownSets[gi].canopies); }
+  if (grassMesh) grassMesh.scale.setScalar(s);
+  // The birds ride the same gate (visibility only: animals do
+  // not sink). A bird crossing the limb at orbit reads as one
+  // more speck of debris in the sky; in the mid band the bird
+  // Points already carry them, and below the band the real
+  // birds are the show. The herd stands on the surface and is
+  // sub-pixel from orbit, so it is left alone.
+  if (birdGroup) birdGroup.visible = vis;
+}
+function floraFadeTarget() { return 1 - sstep(95, 160, sph.r); } // full flora by r=95, gone by r=160 (orbit starts at 175)
 
 // ---------- per-frame ladder drive ----------
 var lastSkinCheck = 0, lastCloudCheck = 0;
@@ -3652,6 +3757,25 @@ function updateLadder(now, dtSec) {
     if (cloudWorld !== W.world || cloudVersion !== W.worldVersion) queueCloudBake();
   }
   if (flowData && vegPrevWorldRef === W.world && now - vegPrevAt > 25000) snapshotVeg();
+  // Ladder fix: flora altitude fade (see applyFloraFade above).
+  applyFloraFade();
+  // Ladder fix: the water wears the SKIN's ocean at orbit. The
+  // water material's colour is set from the sky palette every
+  // frame (updateSkyAndSun: steel blue at noon, roughness 0.12),
+  // which is a fair mirror standing in a lake and a pale glassy
+  // disc from orbit: it never showed the classification at all,
+  // while the terrain under it wore the baked skin (deep ocean
+  // [18,50,72]). As the skin weight rises the water now blends
+  // to the bake's own mean deep-water colour, roughens so the
+  // mirror glint dies, and turns nearly opaque so the dark
+  // seabed stops diluting it. At ground level (skinW 0) every
+  // value is exactly the shipped one.
+  if (waterMat && skinOceanAvg && _wTarget) {
+    _wTarget.setRGB(skinOceanAvg[0] / 255, skinOceanAvg[1] / 255, skinOceanAvg[2] / 255, THREE.SRGBColorSpace);
+    waterMat.color.lerp(_wTarget, skinWCur * 0.95);
+    waterMat.roughness = lerp(0.12, 0.62, skinWCur);
+    waterMat.opacity = lerp(waterMat.opacity, 0.97, skinWCur);
+  }
   var midF = sstep(30, 55, sph.r) * (1 - sstep(200, 260, sph.r));
   updatePoints(midF);
   updateMarkers();
@@ -3956,7 +4080,13 @@ function buildBirds() {
 
 function updateBirds(dt, act) {
   if (!birdGroup) return;
-  var vis = act > 0.03 && birdSpots.length > 0;
+  // Ladder fix: the altitude gate is ANDed in here, where bird
+  // visibility is owned, not in applyFloraFade (which this
+  // assignment would overwrite an hour later in the same frame).
+  // Above the flora band the birds and their mid-band Points
+  // (whose opacity keys off this flag) are both gone: a bird
+  // crossing the limb at orbit reads as debris, not life.
+  var vis = act > 0.03 && birdSpots.length > 0 && floraFadeCur > 0.02;
   birdGroup.visible = vis;
   if (!vis) return;
   var n = W.world.size;
@@ -4498,7 +4628,7 @@ function init() {
   dummy = new THREE.Object3D();
   tmpColor = new THREE.Color();
   _wv = new THREE.Vector3();
-  _camT = new THREE.Vector3(); _camOff = new THREE.Vector3(); _look = new THREE.Vector3();
+  _camT = new THREE.Vector3(); _camOff = new THREE.Vector3(); _look = new THREE.Vector3(); _camA = new THREE.Vector3();
   _sdTmp = new THREE.Vector3();
   var trunkGeo = new THREE.CylinderGeometry(0.10, 0.16, 1.15, 5);
   trunkGeo.translate(0, 0.575, 0);
@@ -4606,6 +4736,15 @@ try {
         cloudReady: !!cloudData,
         markers: markerData.map(function (m) { return { id: m.id, gx: Math.round((m.dynamic ? dawnGx() : m.gx) * 10) / 10, gy: m.gy, tag: m.tag, title: m.title }; }),
         orbit: ladderOrbit, shadowFrozen: renderer ? !renderer.shadowMap.autoUpdate : null,
+        boundR: Math.round(lastBoundR * 10) / 10,
+        floraF: Math.round(floraFadeTarget() * 1000) / 1000, floraApplied: Math.round(floraFadeCur * 1000) / 1000,
+        floraVis: trunks ? trunks.visible : null, floraScale: trunks ? Math.round(trunks.scale.x * 1000) / 1000 : null,
+        rocksVis: rocksMesh ? rocksMesh.visible : null,
+        birdsVis: birdGroup ? birdGroup.visible : null,
+        oceanAvg: skinOceanAvg,
+        waterCol: waterMat ? [Math.round(waterMat.color.r * 255), Math.round(waterMat.color.g * 255), Math.round(waterMat.color.b * 255)] : null,
+        waterRough: waterMat ? Math.round(waterMat.roughness * 1000) / 1000 : null,
+        waterOp: waterMat ? Math.round(waterMat.opacity * 1000) / 1000 : null,
         atmo: !!atmoMesh, atmoAmt: atmoMat ? Math.round(atmoMat.uniforms.uAmt.value * 1000) / 1000 : null,
         clouds: !!cloudMesh, cloudOpacity: cloudMat ? Math.round(cloudMat.uniforms.uOpacity.value * 1000) / 1000 : null,
         camNear: camera ? camera.near : null,

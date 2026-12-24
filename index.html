@@ -1422,7 +1422,7 @@ function refreshHud() {
   var doy = dayOfYear(world);
   var season = SEASONS[Math.floor(doy / 30.4) % 12];
   ageLine.textContent = 'Year ' + yr + ' · Day ' + (doy + 1) + ' · ' + season;
-  seedLine.textContent = seedCode(world) + ' · ' + (world.mode === 'continent' ? 'generated continent' : 'blank canvas') + ' · build L4';
+  seedLine.textContent = seedCode(world) + ' · ' + (world.mode === 'continent' ? 'generated continent' : 'blank canvas') + ' · build L5';
   // The label names the light you are actually looking at.
   // On the globe that light is LOCAL (globe-fixes pass): the
   // 3D module publishes the camera's local hour — the global
@@ -1620,7 +1620,7 @@ var diagErrsEl = document.getElementById('diagErrs');
 var diagTimer = 0;
 function diagNum(v, d) { return (typeof v === 'number' && isFinite(v)) ? v.toFixed(d) : 'n/a'; }
 function refreshDiag() {
-  var lines = ['build: L4'];
+  var lines = ['build: L5'];
   try {
     var e3 = window.__em3d;
     if (e3 && e3.diag) {
@@ -1628,6 +1628,7 @@ function refreshDiag() {
       lines.push('gl: ' + d.glKind);
       lines.push('vendor: ' + (d.glVendor || 'n/a'));
       lines.push('renderer: ' + (d.glRenderer || 'n/a'));
+      lines.push('tex units: worst ' + d.texWorst + ' of ' + d.texLimit + (d.texWorstKey ? ' (' + d.texWorstKey + ')' : ''));
       lines.push('dpr: ' + diagNum(d.dpr, 2) + '  css: ' + d.cssW + 'x' + d.cssH + '  buf: ' + d.bufW + 'x' + d.bufH);
       lines.push('skinW: ' + diagNum(d.skinW, 3) + '  flatW: ' + diagNum(d.flatW, 3));
       lines.push('sph.r: ' + diagNum(d.sphR, 1) + '  px/cell: ' + diagNum(d.pxPerCell, 1));
@@ -2092,11 +2093,14 @@ function makePhotoUniforms() {
   var dummyN = new THREE.DataTexture(new Uint8Array([128, 128, 255, 255]), 1, 1);
   dummyN.needsUpdate = true;
   return {
-    uTexGrass: { value: dummyC }, uTexGrassN: { value: dummyN },
-    uTexDirt: { value: dummyC }, uTexDirtN: { value: dummyN },
-    uTexRock: { value: dummyC }, uTexRockN: { value: dummyN },
-    uTexSand: { value: dummyC }, uTexSandN: { value: dummyN },
-    uTexSnow: { value: dummyC }, uTexSnowN: { value: dummyN },
+    // Ladder fix 5: the five photo albedos and their five derived
+    // normals ride TWO atlas textures (uAtlasC / uAtlasN), not ten
+    // separate samplers. The terrain program had grown to 20
+    // fragment texture units (18 custom + map + shadow map),
+    // over the 16-unit limit of phone GPUs (Adreno), where the
+    // program failed validation and the terrain fell back to a
+    // flat wash. Atlases bring the custom count to 10.
+    uAtlasC: { value: dummyC }, uAtlasN: { value: dummyN },
     uMask1: { value: dummyC }, uMask2: { value: dummyC }, uAO: { value: dummyC },
     uPhotoOn: { value: 0 },
     uTileNear: { value: 16.0 }, uTileFar: { value: 64.0 },
@@ -2194,22 +2198,65 @@ function loadPhotoTextures() {
   }
 }
 
+// ---------- photo atlases (ladder fix 5) ----------
+// The terrain fragment shader once sampled the five photo
+// albedos and their five Sobel normals as ten separate textures.
+// With the masks, AO, skin pair, noise and field textures the
+// program reached 20 fragment texture units; desktop GL allows
+// 32, but phone GPUs (Adreno 830) allow 16, where the program
+// failed validation outright and the ground rendered as a flat
+// pale wash with near-black land. So the photos now pack into
+// two atlases: one colour, one normal. Layout: 3 columns x 2
+// rows of 512px tiles (grass, dirt, rock, sand, snow), each tile
+// drawn with a 32px wrapped border (the source drawn 3x3) so
+// fract() sampling inside a tile wraps like the old
+// RepeatWrapping textures did, mip edges included. Canvas rows
+// are placed flipped so that, under the texture's flipY, shader
+// row 0 is v-row 0 (see atlasUv in the terrain injection).
+// Visual cost, declared: the three 1024px sources (grass, dirt,
+// rock) are drawn down to the 512px tile, matching the 512px
+// their normal maps were always derived at; total texture
+// memory drops (two 1728x1152 atlases vs ten separate maps).
+var photoAtlas = null;      // { color, normal } THREE.CanvasTexture
+var ATLAS_ORDER = ['grass', 'dirt', 'rock', 'sand', 'snow'];
+var ATLAS_TILE = 512, ATLAS_PAD = 32, ATLAS_COLS = 3, ATLAS_ROWS = 2;
+function buildPhotoAtlases() {
+  if (!photoTex) return;
+  var cell = ATLAS_TILE + ATLAS_PAD * 2;
+  var Wpx = cell * ATLAS_COLS, Hpx = cell * ATLAS_ROWS;
+  function makeAtlas(pick) {
+    var c = document.createElement('canvas'); c.width = Wpx; c.height = Hpx;
+    var g = c.getContext('2d');
+    ATLAS_ORDER.forEach(function (name, i) {
+      var img = pick(name); if (!img) return;
+      var col = i % ATLAS_COLS, row = Math.floor(i / ATLAS_COLS);
+      var ox = col * cell, oy = (ATLAS_ROWS - 1 - row) * cell; // flipped row, see header
+      for (var dy = -1; dy <= 1; dy++) for (var dx = -1; dx <= 1; dx++)
+        g.drawImage(img, ox + ATLAS_PAD + dx * ATLAS_TILE, oy + ATLAS_PAD + dy * ATLAS_TILE, ATLAS_TILE, ATLAS_TILE);
+    });
+    return c;
+  }
+  var tCol = new THREE.CanvasTexture(makeAtlas(function (n) { return photoTex[n].map.image; }));
+  tCol.wrapS = tCol.wrapT = THREE.RepeatWrapping;
+  tCol.colorSpace = THREE.SRGBColorSpace;
+  tCol.anisotropy = 8;
+  var tNrm = new THREE.CanvasTexture(makeAtlas(function (n) { return photoTex[n].nrm.image; }));
+  tNrm.wrapS = tNrm.wrapT = THREE.RepeatWrapping;
+  tNrm.anisotropy = 8;
+  photoAtlas = { color: tCol, normal: tNrm };
+}
+
 // Bind the photographs to the terrain uniforms and the flora
 // materials. Safe to call before init() has built anything —
 // every target is guarded, and init() calls it again at the end.
 function applyPhotoMaterials() {
   if (!photoReady || !photoTex) return;
   if (photoUniforms) {
-    photoUniforms.uTexGrass.value = photoTex.grass.map;
-    photoUniforms.uTexGrassN.value = photoTex.grass.nrm;
-    photoUniforms.uTexDirt.value = photoTex.dirt.map;
-    photoUniforms.uTexDirtN.value = photoTex.dirt.nrm;
-    photoUniforms.uTexRock.value = photoTex.rock.map;
-    photoUniforms.uTexRockN.value = photoTex.rock.nrm;
-    photoUniforms.uTexSand.value = photoTex.sand.map;
-    photoUniforms.uTexSandN.value = photoTex.sand.nrm;
-    photoUniforms.uTexSnow.value = photoTex.snow.map;
-    photoUniforms.uTexSnowN.value = photoTex.snow.nrm;
+    if (!photoAtlas) buildPhotoAtlases();
+    if (photoAtlas) {
+      photoUniforms.uAtlasC.value = photoAtlas.color;
+      photoUniforms.uAtlasN.value = photoAtlas.normal;
+    }
     photoUniforms.uPhotoOn.value = 1;
   }
   if (crownMat && !crownMat.map) {
@@ -3091,6 +3138,7 @@ function applyQuality() {
 var lastFrameNow = 0;
 function frame(now) {
   if (!ready) return;
+  auditPrograms(); // texture-unit guard (ladder fix 5): cached unless the compiled-program set changed
   var dt = Math.min(100, now - (lastFrameNow || now));
   lastFrameNow = now;
   var w = W.world;
@@ -4734,6 +4782,64 @@ function probe() {
            arrival: Math.round(arrivalF * 100) / 100, sunHold: !!W.sunHold, speed: W.speed };
 }
 
+// ---------- texture-unit guard (ladder fix 5) ----------
+// The phone failure this guards: the terrain program reached 20
+// fragment texture units while Adreno GPUs allow 16, so the
+// program failed validation and the ground lost its material.
+// Desktop GL allows 32, so no local test could see it. This
+// audit counts ACTIVE sampler uniforms of every compiled
+// program by raw GL introspection (not source reading), caches
+// by program count, and warns once per program when a program
+// comes within 2 units of THIS device's limit. The diagnostics
+// overlay shows the worst count next to the limit, so a future
+// overrun is visible in one screenshot.
+var texAuditCache = null, texAuditProgCount = -1, texWarnedKeys = {};
+function texProgLabel(names) {
+  function has(s) { for (var i = 0; i < names.length; i++) if (names[i].indexOf(s) === 0) return true; return false; }
+  if (has('uAtlasC') || has('uTexGrass')) return 'terrain';
+  if (has('uGlintAmt')) return 'water';
+  if (has('uCloudTex')) return 'clouds';
+  if (names.length === 0) return 'no-sampler program';
+  return names.slice(0, 3).join('+');
+}
+function auditPrograms() {
+  if (!renderer) return null;
+  var progs = (renderer.info && renderer.info.programs) || [];
+  if (texAuditCache && texAuditProgCount === progs.length) return texAuditCache;
+  texAuditProgCount = progs.length;
+  var gl = renderer.getContext();
+  var limit = 0;
+  try { limit = gl.getParameter(gl.MAX_TEXTURE_IMAGE_UNITS); } catch (e) { /* no GL yet */ }
+  var SAMPLERS = {};
+  [gl.SAMPLER_2D, gl.SAMPLER_CUBE, gl.SAMPLER_3D, gl.SAMPLER_2D_ARRAY,
+   gl.SAMPLER_2D_SHADOW, gl.SAMPLER_CUBE_SHADOW, gl.SAMPLER_2D_ARRAY_SHADOW,
+   0x8DCA, 0x8DCB, 0x8DCE, 0x8DCF, 0x8DD2, 0x8DD3, 0x8DD6, 0x8DD7].forEach(function (t) { if (t !== undefined) SAMPLERS[t] = true; });
+  var worst = 0, worstKey = '', list = [];
+  for (var i = 0; i < progs.length; i++) {
+    var gp = null;
+    try { gp = progs[i].program; } catch (e) { /* entry without a GL program */ }
+    if (!gp || !gl.isProgram(gp)) continue;
+    var cnt = 0, names = [];
+    try {
+      if (!gl.getProgramParameter(gp, gl.LINK_STATUS)) continue;
+      var nu = gl.getProgramParameter(gp, gl.ACTIVE_UNIFORMS);
+      for (var j = 0; j < nu; j++) {
+        var info = gl.getActiveUniform(gp, j);
+        if (info && SAMPLERS[info.type]) { cnt += info.size; names.push(info.name.replace(/\[\d+\]$/, '')); }
+      }
+    } catch (e) { continue; }
+    var key = texProgLabel(names);
+    list.push({ key: key, count: cnt, names: names });
+    if (cnt > worst) { worst = cnt; worstKey = key; }
+    if (limit && cnt > limit - 2 && !texWarnedKeys[key + ':' + cnt]) {
+      texWarnedKeys[key + ':' + cnt] = true;
+      if (window.console && console.warn) console.warn('Emergence texture guard: the "' + key + '" shader program uses ' + cnt + ' fragment texture units; this GPU allows ' + limit + ' and the safe budget is ' + (limit - 2) + '. It may fail validation on this device.');
+    }
+  }
+  texAuditCache = { limit: limit, worst: worst, worstKey: worstKey, programs: list };
+  return texAuditCache;
+}
+
 // ---------- init ----------
 function init() {
   renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
@@ -4801,11 +4907,19 @@ function init() {
         '#include <worldpos_vertex>\n\tvWPos = (modelMatrix * vec4(transformed, 1.0)).xyz;');
     shader.fragmentShader = (
       'varying vec3 vWPos;\n' +
-      'uniform sampler2D uTexGrass; uniform sampler2D uTexGrassN;\n' +
-      'uniform sampler2D uTexDirt; uniform sampler2D uTexDirtN;\n' +
-      'uniform sampler2D uTexRock; uniform sampler2D uTexRockN;\n' +
-      'uniform sampler2D uTexSand; uniform sampler2D uTexSandN;\n' +
-      'uniform sampler2D uTexSnow; uniform sampler2D uTexSnowN;\n' +
+      'uniform sampler2D uAtlasC; uniform sampler2D uAtlasN;\n' +
+      // Ladder fix 5: atlas addressing. Tiles are 512px in 576px
+      // cells on a 1728x1152 canvas (3 cols x 2 rows); the pad
+      // fraction keeps fract() sampling inside the tile's own
+      // wrapped border. Tile order: grass 0, dirt 1, rock 2,
+      // sand 3, snow 4 (see buildPhotoAtlases).
+      'const vec2 ATLAS_CELL = vec2(0.33333333, 0.5);\n' +
+      'const vec2 ATLAS_PADF = vec2(0.01851852, 0.02777778);\n' +
+      'const vec2 ATLAS_INNER = vec2(0.29629630, 0.44444444);\n' +
+      'vec2 atlasUv(float tile, vec2 uv) {\n' +
+      '  vec2 org = vec2(mod(tile, 3.0), floor(tile / 3.0)) * ATLAS_CELL;\n' +
+      '  return org + ATLAS_PADF + fract(uv) * ATLAS_INNER;\n' +
+      '}\n' +
       'uniform sampler2D uMask1; uniform sampler2D uMask2; uniform sampler2D uAO;\n' +
       'uniform float uPhotoOn; uniform float uTileNear; uniform float uTileFar;\n' +
       'uniform sampler2D uSkin; uniform sampler2D uSkinPrev; uniform float uSkinW; uniform float uSkinFade;\n' +
@@ -4831,11 +4945,11 @@ function init() {
         '    float wSand = m1.b;',
         '    float wSnow = m2.r;',
         '    float wDirt = clamp(1.0 - (wGrass + wRock + wSand + wSnow), 0.0, 1.0);',
-        '    vec3 cGrass = mix(texture2D(uTexGrass, uvA).rgb, texture2D(uTexGrass, uvB).rgb, farF);',
-        '    vec3 cDirt0 = mix(texture2D(uTexDirt, uvA).rgb, texture2D(uTexDirt, uvB).rgb, farF);',
-        '    vec3 cRock = mix(texture2D(uTexRock, uvA).rgb, texture2D(uTexRock, uvB).rgb, farF);',
-        '    vec3 cSand = mix(texture2D(uTexSand, uvA).rgb, texture2D(uTexSand, uvB).rgb, farF);',
-        '    vec3 cSnow = mix(texture2D(uTexSnow, uvA).rgb, texture2D(uTexSnow, uvB).rgb, farF);',
+        '    vec3 cGrass = mix(texture2D(uAtlasC, atlasUv(0.0, uvA)).rgb, texture2D(uAtlasC, atlasUv(0.0, uvB)).rgb, farF);',
+        '    vec3 cDirt0 = mix(texture2D(uAtlasC, atlasUv(1.0, uvA)).rgb, texture2D(uAtlasC, atlasUv(1.0, uvB)).rgb, farF);',
+        '    vec3 cRock = mix(texture2D(uAtlasC, atlasUv(2.0, uvA)).rgb, texture2D(uAtlasC, atlasUv(2.0, uvB)).rgb, farF);',
+        '    vec3 cSand = mix(texture2D(uAtlasC, atlasUv(3.0, uvA)).rgb, texture2D(uAtlasC, atlasUv(3.0, uvB)).rgb, farF);',
+        '    vec3 cSnow = mix(texture2D(uAtlasC, atlasUv(4.0, uvA)).rgb, texture2D(uAtlasC, atlasUv(4.0, uvB)).rgb, farF);',
         '    vec3 cDirt = cDirt0 * (1.0 - m2.g * 0.45);',
         '    vec3 photo = cDirt * wDirt + cGrass * wGrass + cRock * wRock + cSand * wSand + cSnow * wSnow;',
         '    float wSum = wDirt + wGrass + wRock + wSand + wSnow;',
@@ -4846,11 +4960,11 @@ function init() {
         '    diffuseColor.rgb = mix(diffuseColor.rgb, photo * aoF, m1.a);',
         '    vec3 tn;',
         '    vec3 nAcc = vec3(0.0);',
-        '    tn = texture2D(uTexDirtN, uvA).rgb * 2.0 - 1.0; nAcc += wDirt * vec3(tn.xy * 0.8, tn.z);',
-        '    tn = texture2D(uTexGrassN, uvA).rgb * 2.0 - 1.0; nAcc += wGrass * vec3(tn.xy * 0.7, tn.z);',
-        '    tn = texture2D(uTexRockN, uvA).rgb * 2.0 - 1.0; nAcc += wRock * vec3(tn.xy * 1.1, tn.z);',
-        '    tn = texture2D(uTexSandN, uvA).rgb * 2.0 - 1.0; nAcc += wSand * vec3(tn.xy * 0.6, tn.z);',
-        '    tn = texture2D(uTexSnowN, uvA).rgb * 2.0 - 1.0; nAcc += wSnow * vec3(tn.xy * 0.35, tn.z);',
+        '    tn = texture2D(uAtlasN, atlasUv(1.0, uvA)).rgb * 2.0 - 1.0; nAcc += wDirt * vec3(tn.xy * 0.8, tn.z);',
+        '    tn = texture2D(uAtlasN, atlasUv(0.0, uvA)).rgb * 2.0 - 1.0; nAcc += wGrass * vec3(tn.xy * 0.7, tn.z);',
+        '    tn = texture2D(uAtlasN, atlasUv(2.0, uvA)).rgb * 2.0 - 1.0; nAcc += wRock * vec3(tn.xy * 1.1, tn.z);',
+        '    tn = texture2D(uAtlasN, atlasUv(3.0, uvA)).rgb * 2.0 - 1.0; nAcc += wSand * vec3(tn.xy * 0.6, tn.z);',
+        '    tn = texture2D(uAtlasN, atlasUv(4.0, uvA)).rgb * 2.0 - 1.0; nAcc += wSnow * vec3(tn.xy * 0.35, tn.z);',
         '    nAcc.xy *= (1.0 - farF) * m1.a;',
         '    gPhotoN = normalize(nAcc + vec3(0.0, 0.0, 0.001));',
         '  }',
@@ -4955,7 +5069,7 @@ function init() {
       '#include <opaque_fragment>'
     ].join('\n'));
   };
-  terrainMat.customProgramCacheKey = function () { return 'em-photo-terrain-v3'; };
+  terrainMat.customProgramCacheKey = function () { return 'em-photo-terrain-v4'; };
   waterMat = new THREE.MeshStandardMaterial({ roughness: 0.12, metalness: 0.0, transparent: true, opacity: 0.8 });
   // Zoom ladder: river glints. The D8 flow accumulation (ladder
   // block) rides the shared field texture; where water is
@@ -5145,6 +5259,7 @@ try {
         vegChange: vegChangeMax
       };
     },
+    texAudit: function () { return auditPrograms(); }, // ladder fix 5: compiled-program sampler audit (also feeds diag)
     diag: function () { // diagnostics overlay feed (ladder fix 4): one read-only snapshot of renderer, ladder, sun, world and texture state; inert in normal use
       var w = W.world, n = w ? w.size : 0;
       var glKind = 'none', glVendor = '', glRenderer = '', bufW = 0, bufH = 0;
@@ -5177,8 +5292,11 @@ try {
       }
       var seedStr = 'n/a';
       try { seedStr = seedCode(w); } catch (e) { /* seed code unavailable */ }
+      var ta = null;
+      try { ta = auditPrograms(); } catch (e) { /* audit unavailable */ }
       return {
         glKind: glKind, glVendor: glVendor, glRenderer: glRenderer,
+        texLimit: ta ? ta.limit : 0, texWorst: ta ? ta.worst : 0, texWorstKey: ta ? ta.worstKey : '',
         dpr: window.devicePixelRatio || 1,
         cssW: renderer ? renderer.domElement.clientWidth : 0, cssH: renderer ? renderer.domElement.clientHeight : 0,
         bufW: bufW, bufH: bufH,

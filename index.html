@@ -44,6 +44,30 @@
   #appTitle .dot { color:#7fd069; }
   #ageLine { font-size:11px; color:#b3cba6; margin-top:1px; white-space:nowrap; }
   #seedLine { font-size:9.5px; color:#7d9271; letter-spacing:.06em; white-space:nowrap; }
+
+  /* ---------- diagnostics overlay (ladder fix 4): read-only, never intercepts touches ---------- */
+  #diagPanel {
+    position:fixed; top:calc(92px + env(safe-area-inset-top)); left:8px; z-index:8;
+    max-width:min(84vw, 430px); padding:7px 10px 8px; pointer-events:none;
+    font-family:ui-monospace, 'SF Mono', Menlo, Consolas, monospace;
+  }
+  #diagHead {
+    display:flex; justify-content:space-between; align-items:center; gap:12px;
+    font-size:10px; letter-spacing:.14em; color:#dff0d2; margin-bottom:4px;
+  }
+  #diagClose {
+    pointer-events:auto; font-family:inherit; font-size:13px; line-height:1; cursor:pointer;
+    color:#e9f2e4; background:rgba(255,255,255,.06); border:1px solid rgba(160,215,170,.25);
+    border-radius:7px; padding:3px 8px; min-height:26px; min-width:30px;
+  }
+  #diagBody {
+    font-family:inherit; font-size:10px; line-height:1.5; color:#cfe3c2;
+    white-space:pre; overflow:hidden;
+  }
+  #diagErrs {
+    font-size:9.5px; line-height:1.45; color:#e8a58c; margin-top:5px;
+    white-space:pre-wrap; word-break:break-word;
+  }
   #topRight { display:flex; gap:6px; align-items:flex-start; position:relative; }
   #lensBar { display:flex; gap:2px; padding:3px; }
   .lensBtn {
@@ -134,6 +158,44 @@
 </style>
 </head>
 <body>
+<script>
+// Ladder fix 4: diagnostics error capture, installed before any
+// app script runs so the overlay can show what a device hit.
+// Ring buffer only; nothing here changes app behaviour.
+window.__emDiagErrs = [];
+(function () {
+  var buf = window.__emDiagErrs, MAX = 24;
+  function push(kind, msg) {
+    try {
+      buf.push({ t: Date.now(), kind: kind, msg: String(msg == null ? '' : msg).slice(0, 300) });
+      if (buf.length > MAX) buf.splice(0, buf.length - MAX);
+    } catch (e) { /* capture must never throw */ }
+  }
+  var prevOnError = window.onerror;
+  window.onerror = function (msg, src, line, col, err) {
+    push('error', (err && err.message) || msg);
+    if (prevOnError) return prevOnError.apply(this, arguments);
+    return false;
+  };
+  window.addEventListener('unhandledrejection', function (ev) {
+    push('reject', (ev.reason && ev.reason.message) || ev.reason);
+  });
+  function wrapConsole(name, kind) {
+    var orig = console[name] && console[name].bind(console);
+    if (!orig) return;
+    console[name] = function () {
+      try {
+        push(kind, Array.prototype.map.call(arguments, function (a) {
+          return (a && a.message) || String(a);
+        }).join(' '));
+      } catch (e) { /* capture must never throw */ }
+      return orig.apply(null, arguments);
+    };
+  }
+  wrapConsole('error', 'console');
+  wrapConsole('warn', 'warn');
+})();
+</script>
 <canvas id="world" class="hidden"></canvas>
 <div id="view3d"></div>
 <div id="markers3d"></div>
@@ -155,8 +217,15 @@
     <div id="worldMenu" class="pill hidden">
       <button id="newWorldBtn">New continent</button>
       <button id="blankBtn">Blank canvas</button>
+      <button id="diagBtn">Diagnostics</button>
     </div>
   </div>
+</div>
+
+<div id="diagPanel" class="pill hidden">
+  <div id="diagHead"><span>Diagnostics</span><button id="diagClose" title="Close diagnostics">×</button></div>
+  <pre id="diagBody">starting</pre>
+  <div id="diagErrs">errors: none captured</div>
 </div>
 
 <div id="brushPop" class="pill hidden">
@@ -1353,7 +1422,7 @@ function refreshHud() {
   var doy = dayOfYear(world);
   var season = SEASONS[Math.floor(doy / 30.4) % 12];
   ageLine.textContent = 'Year ' + yr + ' · Day ' + (doy + 1) + ' · ' + season;
-  seedLine.textContent = seedCode(world) + ' · ' + (world.mode === 'continent' ? 'generated continent' : 'blank canvas') + ' · build L3';
+  seedLine.textContent = seedCode(world) + ' · ' + (world.mode === 'continent' ? 'generated continent' : 'blank canvas') + ' · build L4';
   // The label names the light you are actually looking at.
   // On the globe that light is LOCAL (globe-fixes pass): the
   // 3D module publishes the camera's local hour — the global
@@ -1540,6 +1609,71 @@ document.getElementById('brushBtn').addEventListener('click', function () {
 document.getElementById('menuBtn').addEventListener('click', function () {
   brushPop.classList.add('hidden');
   worldMenu.classList.toggle('hidden');
+});
+// ---------- diagnostics overlay (ladder fix 4) ----------
+// Read-only panel fed by the 3D module's diag() snapshot and the
+// error ring buffer installed at the top of <body>. It changes no
+// rendering state; the refresh timer runs only while it is open.
+var diagPanel = document.getElementById('diagPanel');
+var diagBody = document.getElementById('diagBody');
+var diagErrsEl = document.getElementById('diagErrs');
+var diagTimer = 0;
+function diagNum(v, d) { return (typeof v === 'number' && isFinite(v)) ? v.toFixed(d) : 'n/a'; }
+function refreshDiag() {
+  var lines = ['build: L4'];
+  try {
+    var e3 = window.__em3d;
+    if (e3 && e3.diag) {
+      var d = e3.diag();
+      lines.push('gl: ' + d.glKind);
+      lines.push('vendor: ' + (d.glVendor || 'n/a'));
+      lines.push('renderer: ' + (d.glRenderer || 'n/a'));
+      lines.push('dpr: ' + diagNum(d.dpr, 2) + '  css: ' + d.cssW + 'x' + d.cssH + '  buf: ' + d.bufW + 'x' + d.bufH);
+      lines.push('skinW: ' + diagNum(d.skinW, 3) + '  flatW: ' + diagNum(d.flatW, 3));
+      lines.push('sph.r: ' + diagNum(d.sphR, 1) + '  px/cell: ' + diagNum(d.pxPerCell, 1));
+      lines.push('local hour: ' + diagNum(d.localHour, 2) + '  dayT: ' + diagNum(d.dayT, 2) + '  sun elev: ' + diagNum(d.sunElevDeg, 1) + ' deg');
+      lines.push('seed: ' + d.seed + '  tick: ' + d.tick + '  wver: ' + d.worldVersion);
+      lines.push('textures.js: ' + (d.texLoaded ? 'loaded' : 'MISSING') + '  photoReady: ' + (d.photoReady ? 'yes' : 'no'));
+      lines.push('skin: ' + d.skinW2 + 'x' + d.skinH2 + '  bakes: ' + d.skinBakes + '  last bake tick: ' + d.skinBakeTick);
+      if (d.cell) {
+        lines.push('cell: gx ' + d.cell.gx + '  gy ' + d.cell.gy);
+        lines.push('elev: ' + diagNum(d.cell.elev, 2) + '  water: ' + diagNum(d.cell.water, 2) + '  moist: ' + diagNum(d.cell.moist, 3) + '  veget: ' + diagNum(d.cell.veget, 3));
+      } else {
+        lines.push('cell: n/a');
+      }
+      lines.push('skin rgb at cell: ' + (d.skinRGB ? d.skinRGB.join(' ') : 'n/a'));
+    } else {
+      lines.push('3D module: not ready');
+    }
+  } catch (err) {
+    lines.push('diag read failed: ' + ((err && err.message) || err));
+  }
+  diagBody.textContent = lines.join('\n');
+  var errs = window.__emDiagErrs || [];
+  if (errs.length) {
+    diagErrsEl.textContent = errs.slice(-4).map(function (e) {
+      return e.kind + ': ' + e.msg;
+    }).join('\n');
+  } else {
+    diagErrsEl.textContent = 'errors: none captured';
+  }
+}
+function setDiag(on) {
+  diagPanel.classList.toggle('hidden', !on);
+  if (diagTimer) { clearInterval(diagTimer); diagTimer = 0; }
+  if (on) { refreshDiag(); diagTimer = setInterval(refreshDiag, 500); }
+}
+document.getElementById('diagBtn').addEventListener('click', function () {
+  worldMenu.classList.add('hidden');
+  setDiag(diagPanel.classList.contains('hidden'));
+});
+document.getElementById('diagClose').addEventListener('click', function () { setDiag(false); });
+document.addEventListener('keydown', function (ev) {
+  if (ev.key !== 'd' && ev.key !== 'D') return;
+  if (ev.metaKey || ev.ctrlKey || ev.altKey) return;
+  var t = ev.target;
+  if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' || t.isContentEditable)) return;
+  setDiag(diagPanel.classList.contains('hidden'));
 });
 // ---------- view toggle: 3D world <-> Map ----------
 // The 3D view is the default. Map mode is the original 2D
@@ -3112,6 +3246,7 @@ var floraFadeCur = -1;          // last applied flora altitude fade (ladder fix)
 var _wTarget = null;            // water colour target temp (allocated in buildLadder)
 var skinWCur = 0;               // smoothed skin weight actually fed to the shader
 var flatCur = 0;                // smoothed relief-flattening weight (ladder fix 2), driven with skinWCur
+var ladderPxPerCell = 0;        // last screen cell size updateLadder read (ladder fix 4, diagnostics overlay)
 var fitHome = false;            // the reset framing still holds (ladder fix 2 follow-up): until the user zooms, frame() blends the goal radius between the relief fit and the flat fit with flatCur
 var fitReliefR = 0, fitFlatR = 0; // the two fit goals stored by the last resetView, in sph.r units (from the target surface point)
 var lastFlatR = 0;              // measured photo-sphere bounding radius from the last resetView (ladder fix 2 follow-up)
@@ -3209,6 +3344,7 @@ var skinCanvas = null, skinCtx = null, skinBakeCanvas = null, skinBakeCtx = null
 var skinPrevCanvas = null, skinPrevCtx = null;
 var skinTex = null, skinPrevTex = null, skinPixels = null;
 var skinFadeT = 1, skinWorld = null, skinVersion = -1, skinBakeAt = 0, skinTimer = 0;
+var skinBakeCount = 0, skinBakeTick = -1; // bake bookkeeping (ladder fix 4, diagnostics overlay)
 var skinDetail = null, skinDetailWorld = null;
 
 function buildSkinDetail() {
@@ -3411,6 +3547,7 @@ function bakeSkin() {
     skinOceanAvg = oN > 20 ? [Math.round(oR / oN), Math.round(oG / oN), Math.round(oB / oN)] : [18, 50, 72];
   }
   skinWorld = w; skinVersion = W.worldVersion; skinBakeAt = performance.now();
+  skinBakeCount++; skinBakeTick = w.tick;
   skinReady = true;
 }
 function queueSkinBake() {
@@ -3854,6 +3991,7 @@ function updateLadder(now, dtSec) {
   var dist = camera.position.distanceTo(_camT);
   var chh = renderer.domElement.clientHeight || window.innerHeight;
   var pxPerCell = (2 * Math.PI * PR / W.world.size) / Math.max(dist, 1) * (chh / (2 * Math.tan(27.5 * Math.PI / 180)));
+  ladderPxPerCell = pxPerCell;
   var target = (1 - sstep(12, 40, pxPerCell)) * (skinReady ? 1 : 0);
   skinWCur += (target - skinWCur) * 0.18;
   if (Math.abs(target - skinWCur) < 0.002) skinWCur = target;
@@ -5005,6 +5143,53 @@ try {
         camNear: camera ? camera.near : null,
         herdPtsOpacity: herdPts ? herdPts.material.opacity : null,
         vegChange: vegChangeMax
+      };
+    },
+    diag: function () { // diagnostics overlay feed (ladder fix 4): one read-only snapshot of renderer, ladder, sun, world and texture state; inert in normal use
+      var w = W.world, n = w ? w.size : 0;
+      var glKind = 'none', glVendor = '', glRenderer = '', bufW = 0, bufH = 0;
+      if (renderer) {
+        try {
+          var gl = renderer.getContext();
+          glKind = (typeof WebGL2RenderingContext !== 'undefined' && gl instanceof WebGL2RenderingContext) ? 'WebGL2' : 'WebGL1';
+          var dbgExt = gl.getExtension('WEBGL_debug_renderer_info');
+          if (dbgExt) {
+            glVendor = String(gl.getParameter(dbgExt.UNMASKED_VENDOR_WEBGL) || '');
+            glRenderer = String(gl.getParameter(dbgExt.UNMASKED_RENDERER_WEBGL) || '');
+          } else {
+            glVendor = String(gl.getParameter(gl.VENDOR) || '');
+            glRenderer = String(gl.getParameter(gl.RENDERER) || '');
+          }
+          bufW = gl.drawingBufferWidth; bufH = gl.drawingBufferHeight;
+        } catch (e) { glKind = 'error'; }
+      }
+      var cell = null, skinRGB = null;
+      if (w && n > 0) {
+        var cgx = Math.round(camLocal.gx), cgy = Math.round(camLocal.gy);
+        cgx = ((cgx % n) + n) % n; cgy = clamp(cgy, 0, n - 1);
+        var cidx = cgy * n + cgx;
+        cell = { gx: cgx, gy: cgy, elev: w.elevation[cidx], water: w.waterDepth[cidx], moist: w.moisture[cidx], veget: w.vegetation[cidx] };
+        if (skinPixels) {
+          var spx = clamp(Math.floor(cgx / n * SKIN_W), 0, SKIN_W - 1), spy = clamp(Math.floor(cgy / n * SKIN_H), 0, SKIN_H - 1);
+          var sq = (spy * SKIN_W + spx) * 4;
+          skinRGB = [skinPixels[sq], skinPixels[sq + 1], skinPixels[sq + 2]];
+        }
+      }
+      var seedStr = 'n/a';
+      try { seedStr = seedCode(w); } catch (e) { /* seed code unavailable */ }
+      return {
+        glKind: glKind, glVendor: glVendor, glRenderer: glRenderer,
+        dpr: window.devicePixelRatio || 1,
+        cssW: renderer ? renderer.domElement.clientWidth : 0, cssH: renderer ? renderer.domElement.clientHeight : 0,
+        bufW: bufW, bufH: bufH,
+        skinW: Math.round(skinWCur * 1000) / 1000, flatW: Math.round(flatCur * 1000) / 1000,
+        sphR: Math.round(sph.r * 10) / 10, pxPerCell: Math.round(ladderPxPerCell * 10) / 10,
+        localHour: Math.round(localHourAt(camLocal.gx) * 100) / 100, dayT: Math.round(camLocal.dayT * 1000) / 1000,
+        sunElevDeg: Math.round(Math.asin(clamp(camLocal.elev, -1, 1)) * 180 / Math.PI * 10) / 10,
+        seed: seedStr, tick: w ? w.tick : -1, worldVersion: W.worldVersion,
+        texLoaded: !!W.EM_TEXTURES, photoReady: !!photoReady,
+        skinW2: SKIN_W, skinH2: SKIN_H, skinBakes: skinBakeCount, skinBakeTick: skinBakeTick,
+        cell: cell, skinRGB: skinRGB
       };
     },
     resetView: function () { resetView(false); },

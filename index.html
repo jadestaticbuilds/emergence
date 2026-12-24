@@ -1353,7 +1353,7 @@ function refreshHud() {
   var doy = dayOfYear(world);
   var season = SEASONS[Math.floor(doy / 30.4) % 12];
   ageLine.textContent = 'Year ' + yr + ' · Day ' + (doy + 1) + ' · ' + season;
-  seedLine.textContent = seedCode(world) + ' · ' + (world.mode === 'continent' ? 'generated continent' : 'blank canvas');
+  seedLine.textContent = seedCode(world) + ' · ' + (world.mode === 'continent' ? 'generated continent' : 'blank canvas') + ' · build L3';
   // The label names the light you are actually looking at.
   // On the globe that light is LOCAL (globe-fixes pass): the
   // 3D module publishes the camera's local hour — the global
@@ -4958,7 +4958,8 @@ try {
     debug: function () { // headless verification hook (globe-fixes pass): live internals, inert in normal use
       return { tgtG: { x: tgtG.x, z: tgtG.z }, tgt: { x: tgt.x, z: tgt.z }, sph: { r: sph.r, th: sph.th, ph: sph.ph },
                camLocal: camLocal, localHour: localHourAt(camLocal.gx), grass: grassCount, grown: grownPlaced, trees: placedTrees,
-               aspect: camera.aspect, herdState: herd.state, arrival: arrivalF };
+               aspect: camera.aspect, herdState: herd.state, arrival: arrivalF,
+               skinW: Math.round(skinWCur * 1000) / 1000, flatW: Math.round(flatCur * 1000) / 1000 }; // ladder fix 3: the ladder weights, permanently on the hook (same values ladder() returns)
     },
     setFocus: function (gx, gy) { // headless hook: put the camera target on a cell, snapped (no easing)
       var n = W.world.size;
